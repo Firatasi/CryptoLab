@@ -1,0 +1,23 @@
+name: cryptolab
+
+services:
+  cryptolab:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: cryptolab:latest
+    container_name: CryptoLab
+    ports:
+      - "127.0.0.1:5173:5173"
+      - "127.0.0.1:8080:8080"
+    environment:
+      WEB_ORIGIN: http://localhost:5173
+      ADMIN_BOOTSTRAP_EMAIL: ${ADMIN_BOOTSTRAP_EMAIL:-admin.com}
+      ADMIN_BOOTSTRAP_PASSWORD: ${ADMIN_BOOTSTRAP_PASSWORD:-cryptoadmin15}
+    volumes:
+      - cryptolab_data:/data/cryptolab
+    stop_grace_period: 30s
+    restart: unless-stopped
+
+volumes:
+  cryptolab_data:

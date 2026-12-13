@@ -1,6 +1,8 @@
 import type { MouseEvent } from 'react';
 import { Link, NavLink, Outlet, useLocation, useNavigate, useParams } from 'react-router-dom';
+import { Moon, Sun } from 'lucide-react';
 import { useAuth } from '@/features/auth/AuthContext';
+import { useTheme } from '@/features/theme/ThemeContext';
 import { loadPersistedJobs } from '@/shared/storage/jobPersistence';
 import { SimulationDisclaimerBar } from '@/shared/ui/Feedback';
 
@@ -13,6 +15,7 @@ function isUuid(val?: string | null): val is string {
 
 export function AppShell() {
   const { user, status, hasRole, hasAuthority, logout } = useAuth();
+  const { isDark, toggleTheme } = useTheme();
   const { sessionId } = useParams<{ sessionId?: string }>();
   const navigate = useNavigate();
   const location = useLocation();
@@ -81,8 +84,27 @@ export function AppShell() {
     }
   };
 
+  const themeToggleControl = (
+    <button
+      type="button"
+      data-testid="theme-toggle-btn"
+      onClick={toggleTheme}
+      aria-label={isDark ? 'Aydınlık moda geç' : 'Karanlık moda geç'}
+      aria-pressed={isDark}
+      title={isDark ? 'Açık Modu Aç' : 'Koyu Modu Aç'}
+      className="inline-flex items-center gap-1.5 rounded-full border border-white/20 bg-[#1a1d24] px-3 py-1.5 text-xs font-medium text-white transition-colors hover:border-white/45 hover:bg-[#262a33]"
+    >
+      {isDark ? (
+        <Sun className="h-3.5 w-3.5 text-amber-300" aria-hidden="true" />
+      ) : (
+        <Moon className="h-3.5 w-3.5 text-neutral-300" aria-hidden="true" />
+      )}
+      <span>{isDark ? 'Açık' : 'Koyu'}</span>
+    </button>
+  );
+
   return (
-    <div className="min-h-screen flex flex-col bg-[#ffffff] text-[#0a0a0a]">
+    <div className="min-h-screen flex flex-col bg-[#ffffff] text-[#0a0a0a] transition-colors">
       <SimulationDisclaimerBar apiMode={apiMode} />
 
       <header className="sticky top-0 z-30 border-b border-[#262626] bg-[#0a0a0a] text-white">
@@ -143,7 +165,7 @@ export function AppShell() {
               ))}
           </nav>
 
-          <div className="flex shrink-0 items-center justify-end gap-3">
+          <div className="flex shrink-0 items-center justify-end gap-2.5">
             {isAuthenticated && user ? (
               <>
                 <div className="hidden items-center gap-2 sm:flex">
@@ -173,9 +195,10 @@ export function AppShell() {
                 >
                   Çıkış
                 </button>
+                {themeToggleControl}
               </>
             ) : (
-              <div className="flex items-center gap-3">
+              <div className="flex items-center gap-2.5">
                 <Link
                   to="/login"
                   className="px-3 py-1.5 text-xs font-normal text-[#a3a3a3] transition-colors hover:text-white"
@@ -188,6 +211,7 @@ export function AppShell() {
                 >
                   Kayıt Ol
                 </Link>
+                {themeToggleControl}
               </div>
             )}
           </div>

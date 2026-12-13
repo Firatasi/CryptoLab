@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { AlertTriangle, BrainCircuit, CheckCircle2, History, X } from 'lucide-react';
-import type { CandleInterval, CandleSeriesResponse, InstrumentItem } from '@/shared/contracts/types';
+import type { CandleSeriesResponse, InstrumentItem } from '@/shared/contracts/types';
 import { queryKeys } from '@/shared/api/queryKeys';
 import { useAuth } from '@/features/auth/AuthContext';
 import { savePersistedJobs } from '@/shared/storage/jobPersistence';
@@ -10,6 +10,7 @@ import { useManagedSseStream } from '@/shared/stream/useManagedSseStream';
 import { formatMoney, formatSignedMoney } from '@/shared/formatting/formatters';
 import { decimalSign } from '@/shared/formatting/decimalParser';
 import { marketApi } from '@/features/market/api';
+import { parseChartTimeframe, resolveCandleRequestParams } from '@/features/market/chartTheme';
 import { InstrumentSelector } from '@/features/market/InstrumentSelector';
 import { PriceCard } from '@/features/market/PriceCard';
 import { CandleChart } from '@/features/market/CandleChart';
@@ -86,7 +87,8 @@ export function TradeWorkspacePage() {
 
   const selectedInstrumentId =
     selectedInstrument?.instrumentId ?? urlInstrumentId ?? aiSeed?.symbol ?? null;
-  const chartInterval = (searchParams.get('interval') as CandleInterval | null) ?? '15m';
+  const chartInterval = parseChartTimeframe(searchParams.get('interval'));
+  const candleReq = useMemo(() => resolveCandleRequestParams(chartInterval, 120), [chartInterval]);
 
   const sessionQuery = useQuery({
     queryKey: queryKeys.sessions.detail(sessionId),
@@ -193,14 +195,20 @@ export function TradeWorkspacePage() {
   });
 
   const candlesQuery = useQuery({
-    queryKey: queryKeys.market.candles(selectedInstrumentId ?? '', chartInterval),
+    queryKey: queryKeys.market.candles(selectedInstrumentId ?? '', candleReq.cacheTag),
     queryFn: async ({ signal }) => {
+      const req = resolveCandleRequestParams(chartInterval, 120);
       const next = await marketApi.getCandles(
-        { instrumentId: selectedInstrumentId!, interval: chartInterval },
-        signal
+        {
+          instrumentId: selectedInstrumentId!,
+          interval: req.interval,
+          limit: req.limit,
+          startTime: req.startTime,
+        },
+        signal,
       );
       const prev = queryClient.getQueryData<CandleSeriesResponse>(
-        queryKeys.market.candles(selectedInstrumentId ?? '', chartInterval)
+        queryKeys.market.candles(selectedInstrumentId ?? '', req.cacheTag),
       );
       return reconcileIncomingCandles(prev, next);
     },

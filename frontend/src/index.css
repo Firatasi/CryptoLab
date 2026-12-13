@@ -113,6 +113,38 @@
   --color-wait: #525252;
 }
 
+html.dark {
+  color-scheme: dark;
+  --background: #0d0f12;
+  --foreground: #eceef2;
+  --card: #14161b;
+  --card-foreground: #eceef2;
+  --popover: #181b21;
+  --popover-foreground: #eceef2;
+  --primary: #eceef2;
+  --primary-foreground: #0d0f12;
+  --secondary: #1b1e25;
+  --secondary-foreground: #d8dce4;
+  --muted: #1b1e25;
+  --muted-foreground: #8a919e;
+  --accent: #232730;
+  --accent-foreground: #f4f5f7;
+  --destructive: #ef4444;
+  --destructive-foreground: #ffffff;
+  --border: #262a33;
+  --input: #101216;
+  --ring: #10b981;
+  --chart-1: #eceef2;
+  --chart-2: #c2c7d0;
+  --chart-3: #8a919e;
+  --chart-4: #4b515e;
+  --chart-5: #2e333d;
+  --border-strong: #323744;
+  --text-secondary: #b8bec9;
+  --color-long: #22c55e;
+  --color-wait: #8a919e;
+}
+
 @layer base {
   *,
   *::before,
@@ -250,4 +282,179 @@
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
   }
+}
+
+/* ==================== SİSTEM GENELİ KARANLIK MOD (OBSIDIAN KARBON) ==================== */
+html.dark .bg-white,
+html.dark .bg-\[\#ffffff\],
+html.dark .bg-\[\#fff\] {
+  background-color: #14161b !important;
+}
+
+html.dark .bg-white\/90,
+html.dark .bg-white\/95,
+html.dark .bg-white\/80 {
+  background-color: rgba(20, 22, 27, 0.94) !important;
+}
+
+html.dark .bg-\[\#f5f5f5\],
+html.dark .bg-\[\#fafafa\] {
+  background-color: #1b1e25 !important;
+}
+
+html.dark .bg-\[\#f5f5f5\]\/60 {
+  background-color: rgba(27, 30, 37, 0.78) !important;
+}
+
+html.dark .hover\:bg-\[\#f5f5f5\]:hover,
+html.dark .hover\:bg-white:hover,
+html.dark .hover\:bg-\[\#e5e5e5\]:hover {
+  background-color: #252932 !important;
+}
+
+html.dark .bg-emerald-50 {
+  background-color: rgba(16, 185, 129, 0.14) !important;
+}
+
+html.dark .bg-red-50,
+html.dark .bg-red-50\/70 {
+  background-color: rgba(239, 68, 68, 0.14) !important;
+}
+
+html.dark .bg-amber-50 {
+  background-color: rgba(245, 158, 11, 0.14) !important;
+}
+
+html.dark .bg-blue-50 {
+  background-color: rgba(16, 185, 129, 0.14) !important;
+}
+
+html.dark .text-\[\#0a0a0a\] {
+  color: #eceef2 !important;
+}
+
+html.dark .text-\[\#262626\] {
+  color: #dcdfe6 !important;
+}
+
+html.dark .text-\[\#525252\] {
+  color: #b8bec9 !important;
+}
+
+html.dark .text-\[\#737373\],
+html.dark .text-\[\#a3a3a3\] {
+  color: #8a919e !important;
+}
+
+html.dark .hover\:text-\[\#0a0a0a\]:hover {
+  color: #ffffff !important;
+}
+
+html.dark .text-\[\#15803d\],
+html.dark .text-\[\#16a34a\] {
+  color: #34d399 !important;
+}
+
+html.dark .text-\[\#dc2626\] {
+  color: #f87171 !important;
+}
+
+html.dark .text-\[\#2563eb\] {
+  color: #34d399 !important;
+}
+
+html.dark .text-\[\#d97706\] {
+  color: #fbbf24 !important;
+}
+
+html.dark .text-\[\#7c3aed\] {
+  color: #c084fc !important;
+}
+
+html.dark .border-\[\#e5e5e5\],
+html.dark .divide-\[\#e5e5e5\] > :not([hidden]) ~ :not([hidden]) {
+  border-color: #262a33 !important;
+}
+
+html.dark .border-\[\#f0f0f0\] {
+  border-color: #262a33 !important;
+}
+
+html.dark .border-\[\#d4d4d4\] {
+  border-color: #323744 !important;
+}
+
+html.dark .border-\[\#0a0a0a\] {
+  border-color: #464d5c !important;
+}
+
+html.dark .hover\:border-\[\#0a0a0a\]:hover {
+  border-color: #8a919e !important;
+}
+
+/* Başlık barı, footer ve nötr koyu paneller (mavi tondan arındırılmış derin karbon) */
+html.dark header.bg-\[\#0a0a0a\],
+html.dark footer.bg-\[\#0a0a0a\] {
+  background-color: #08090c !important;
+  border-color: #232730 !important;
+}
+
+html.dark header .bg-white.text-\[\#0a0a0a\],
+html.dark header a.bg-white,
+html.dark header button.bg-white {
+  background-color: #eceef2 !important;
+  color: #0d0f12 !important;
+}
+
+html.dark header a.bg-white:hover,
+html.dark header button.bg-white:hover {
+  background-color: #ffffff !important;
+}
+
+/* Birincil eylem butonları, aktif periyotlar ve seçili sekmeler — göz yormayan zümrüt-teal vurgu */
+html.dark button.bg-\[\#0a0a0a\].text-white,
+html.dark [role="tab"].bg-\[\#0a0a0a\],
+html.dark span.bg-\[\#0a0a0a\].text-white {
+  background-color: #0f766e !important;
+  border-color: #14b8a6 !important;
+  color: #ffffff !important;
+}
+
+html.dark button.bg-\[\#0a0a0a\].text-white:hover,
+html.dark [role="tab"].bg-\[\#0a0a0a\]:hover {
+  background-color: #115e59 !important;
+}
+
+/* Watchlist seçili satır ve koyu vurgu kartları */
+html.dark div.bg-\[\#0a0a0a\].text-white {
+  background-color: #1e222a !important;
+  border-color: #343944 !important;
+}
+
+html.dark [data-testid^="watchlist-row-"].bg-\[\#0a0a0a\] {
+  background-color: #20242c !important;
+  box-shadow: inset 3px 0 0 #10b981;
+}
+
+/* Form alanları ve seçim kutuları */
+html.dark input:not([type="checkbox"]):not([type="radio"]):not([type="color"]):not([type="range"]),
+html.dark select,
+html.dark textarea {
+  background-color: #101216 !important;
+  color: #eceef2 !important;
+  border-color: #2f343f !important;
+}
+
+html.dark input::placeholder,
+html.dark textarea::placeholder {
+  color: #6b7280 !important;
+}
+
+html.dark table thead th,
+html.dark table thead tr {
+  background-color: #181b22 !important;
+}
+
+html.dark table tbody tr:hover {
+  background-color: #1c2028 !important;
 }
