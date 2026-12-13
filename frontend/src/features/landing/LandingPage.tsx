@@ -217,7 +217,7 @@ export function LandingPage() {
         </div>
       </section>
 
-      {/* Canlı Binance TradingView Grafik ve Piyasa Genel Bakış Terminali */}
+      {/* Canlı Binance Grafik ve Piyasa Genel Bakış Terminali */}
       <div id="terminal" className="scroll-mt-16">
         <BinanceMarketTerminal />
       </div>

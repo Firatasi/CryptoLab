@@ -383,4 +383,44 @@ describe('Oturum Komisyon & Risk Profilleri ve 50x Kaldıraç Desteği', () => {
     expect(lossBox).toHaveTextContent('Gerçekleşen: −22,0756 USDT');
     expect(lossBox).toHaveTextContent('Açık PnL: 0,00 USDT');
   });
+
+  it('Açık limit emri olan oturumda Emir Rezervi kalemini ayrı gösterir', async () => {
+    setAccessToken(TEST_TOKENS.user);
+
+    server.use(
+      http.get('/api/v1/sim/sessions', () =>
+        HttpResponse.json({
+          items: [
+            {
+              id: 'sess-limit',
+              name: 'Limit Emir Cüzdanı',
+              mode: 'LIVE_PAPER',
+              status: 'RUNNING',
+              currency: 'USDT',
+              initialDeposit: '10000',
+              availableBalance: '8000',
+              isolatedMargin: '0',
+              reservedBalance: '2000',
+              equity: '10000',
+              realizedPnl: '0',
+              unrealizedPnl: '0',
+              netPnl: '0',
+              netPnlPercent: '0.00',
+              openPositionCount: 0,
+              ruleProfileId: '88888888-8888-4888-8888-888888888888',
+              riskPolicyId: '99999999-9999-4999-8999-999999999997',
+              createdAt: '2026-11-18T00:10:00Z',
+              updatedAt: '2026-11-18T00:10:00Z',
+            },
+          ],
+        }),
+      ),
+    );
+
+    renderAt(['/sessions']);
+
+    expect(await screen.findByText(/Emir Rezervi:\s*2\.000,00 USDT/)).toBeInTheDocument();
+    const limitBox = await screen.findByTestId('wallet-pnl-sess-limit');
+    expect(limitBox).toHaveTextContent('0,00 USDT');
+  });
 });
