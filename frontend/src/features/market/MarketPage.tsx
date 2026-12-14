@@ -10,10 +10,11 @@ import { formatDecimal, formatReasonCode } from '@/shared/formatting/formatters'
 import { Badge, Button, Card, CardHeader } from '@/shared/ui/Primitives';
 import { ConnectionStatusBadge } from '@/shared/ui/Feedback';
 import { marketApi } from './api';
-import { parseChartTimeframe, resolveCandleRequestParams, type ChartTimeframe } from './chartTheme';
+import { candleRefetchIntervalMs, parseChartTimeframe, resolveCandleRequestParams, type ChartTimeframe } from './chartTheme';
 import { InstrumentSelector } from './InstrumentSelector';
 import { PriceCard } from './PriceCard';
 import { CandleChart } from './CandleChart';
+import { useHistoricalCandleBackfill } from './useHistoricalCandleBackfill';
 import {
   mergeLiveSnapshotIntoCandles,
   reconcileIncomingCandles,
@@ -40,7 +41,7 @@ export function MarketPage() {
     queryKey: queryKeys.market.quote(selectedId ?? ''),
     queryFn: ({ signal }) => marketApi.getSnapshot(selectedId!, signal),
     enabled: Boolean(selectedId),
-    refetchInterval: stream.status === 'LIVE' ? false : 2_000,
+    refetchInterval: stream.status === 'LIVE' ? 3_000 : 2_000,
   });
 
   const candlesQuery = useQuery({
@@ -62,13 +63,20 @@ export function MarketPage() {
       return reconcileIncomingCandles(prev, next);
     },
     enabled: Boolean(selectedId),
-    refetchInterval: intervalParam === '1m' ? 1_500 : 2_500,
+    refetchInterval: candleRefetchIntervalMs(intervalParam),
   });
 
-  const liveCandles = useMemo(
+  const baseLiveCandles = useMemo(
     () => mergeLiveSnapshotIntoCandles(candlesQuery.data, quoteQuery.data),
     [candlesQuery.data, quoteQuery.data]
   );
+
+  const backfill = useHistoricalCandleBackfill({
+    instrumentId: selectedId,
+    interval: candleReq.interval,
+    liveSeries: baseLiveCandles,
+  });
+  const liveCandles = backfill.series;
 
   const activeSessionId = loadPersistedJobs(user?.id).activeSessionId;
 
@@ -129,7 +137,7 @@ export function MarketPage() {
       </div>
 
       <div className="grid gap-4 lg:grid-cols-[320px_1fr]">
-        <div className="h-[680px]">
+        <div className="h-[520px] lg:h-[760px]">
           <InstrumentSelector
             selectedInstrumentId={selectedId}
             onSelectInstrument={handleSelectInstrument}
@@ -158,7 +166,11 @@ export function MarketPage() {
             error={candlesQuery.isError ? candlesQuery.error : null}
             onRetry={() => void candlesQuery.refetch()}
             timezone={timezone}
-            height={360}
+            height={520}
+            initialVisibleBars={candleReq.initialVisibleBars}
+            hasMoreHistory={backfill.hasMoreHistory}
+            loadingHistory={backfill.loadingHistory}
+            onLoadMoreHistory={backfill.loadMoreHistory}
           />
 
           {selectedInstrument && (

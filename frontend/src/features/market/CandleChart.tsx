@@ -10,20 +10,15 @@ import {
 import { Badge, Card, QualityBadge, Skeleton } from '@/shared/ui/Primitives';
 import { ErrorBanner, EmptyState } from '@/shared/ui/Feedback';
 import { cn } from '@/shared/ui/cn';
-import { getChartStyleTitle, type ChartStyle, type ChartTimeframe } from './chartTheme';
+import {
+  getChartStyleTitle,
+  type ChartStyle,
+  type ChartTimeframe,
+} from './chartTheme';
+import { ChartTimeframeSelector } from './ChartTimeframeSelector';
 import { InteractiveChartSurface, type FormattedChartBar } from './InteractiveChartSurface';
 
 export { formatChartCrosshairTime, formatChartTickMark } from './chartTime';
-
-const INTERVAL_OPTIONS: readonly { value: ChartTimeframe; label: string; title?: string }[] = [
-  { value: '1m', label: '1dk' },
-  { value: '5m', label: '5dk' },
-  { value: '15m', label: '15dk' },
-  { value: '1h', label: '1s' },
-  { value: '4h', label: '4s' },
-  { value: '1d', label: '1G' },
-  { value: '1y', label: '1Y', title: '1 Yıllık Günlük Mum Grafiği (365 Gün)' },
-];
 
 export interface CandleChartProps {
   series: CandleSeriesResponse | null | undefined;
@@ -34,6 +29,10 @@ export interface CandleChartProps {
   onRetry?: () => void;
   timezone?: TimezonePreference;
   height?: number;
+  initialVisibleBars?: number;
+  hasMoreHistory?: boolean;
+  loadingHistory?: boolean;
+  onLoadMoreHistory?: () => void;
 }
 
 /**
@@ -49,7 +48,11 @@ export function CandleChart({
   error = null,
   onRetry,
   timezone = 'Europe/Istanbul',
-  height = 340,
+  height = 480,
+  initialVisibleBars,
+  hasMoreHistory = false,
+  loadingHistory = false,
+  onLoadMoreHistory,
 }: CandleChartProps) {
   const [chartStyle, setChartStyle] = useState<ChartStyle>('CANDLE');
   const [showVolume, setShowVolume] = useState<boolean>(true);
@@ -168,31 +171,15 @@ export function CandleChart({
 
           <span className="h-4 w-px bg-[#d4d4d4]" aria-hidden="true" />
 
-          <div className="flex items-center gap-1" role="group" aria-label="Grafik zaman aralığı">
-            {INTERVAL_OPTIONS.map((item) => (
-              <button
-                key={item.value}
-                type="button"
-                title={item.title}
-                onClick={() => onIntervalChange(item.value)}
-                aria-pressed={interval === item.value}
-                className={cn(
-                  'rounded-none border px-2 py-1 font-mono text-xs transition-colors',
-                  interval === item.value
-                    ? 'border-[#0a0a0a] bg-[#0a0a0a] font-semibold text-white'
-                    : 'border-[#e5e5e5] bg-[#f5f5f5] text-[#737373] hover:border-[#0a0a0a] hover:text-[#0a0a0a]',
-                )}
-              >
-                {item.label}
-              </button>
-            ))}
-          </div>
+          <ChartTimeframeSelector value={interval} onChange={onIntervalChange} />
         </div>
       </div>
 
       <div className="p-3">
         {loading ? (
-          <Skeleton className="w-full" />
+          <div style={{ height }}>
+            <Skeleton className="h-full w-full" />
+          </div>
         ) : error ? (
           <ErrorBanner error={error} title="Mum verisi yüklenemedi" onRetry={onRetry} />
         ) : !series || series.bars.length === 0 ? (
@@ -233,6 +220,10 @@ export function CandleChart({
               showVolume={showVolume}
               timezone={timezone}
               height={height}
+              initialVisibleBars={initialVisibleBars}
+              hasMoreHistory={hasMoreHistory}
+              loadingHistory={loadingHistory}
+              onLoadMoreHistory={onLoadMoreHistory}
               containerTestId="candle-chart-canvas"
               onCrosshairTimeChange={setHoveredTime}
               fallbackContent={

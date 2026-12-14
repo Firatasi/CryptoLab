@@ -28,21 +28,14 @@ import { cn } from '@/shared/ui/cn';
 import { marketApi, type BinanceTickerItem } from './api';
 import { useFavoriteInstruments } from './useFavoriteInstruments';
 import {
+  candleRefetchIntervalMs,
   resolveCandleRequestParams,
   type ChartStyle,
   type ChartTimeframe,
 } from './chartTheme';
+import { ChartTimeframeSelector } from './ChartTimeframeSelector';
 import { InteractiveChartSurface, type FormattedChartBar } from './InteractiveChartSurface';
-
-const INTERVALS: { value: ChartTimeframe; label: string; title?: string }[] = [
-  { value: '1m', label: '1dk' },
-  { value: '5m', label: '5dk' },
-  { value: '15m', label: '15dk' },
-  { value: '1h', label: '1s' },
-  { value: '4h', label: '4s' },
-  { value: '1d', label: '1G' },
-  { value: '1y', label: '1Y', title: '1 Yıllık Günlük Mum Grafiği (365 Gün)' },
-];
+import { useHistoricalCandleBackfill } from './useHistoricalCandleBackfill';
 
 type WatchlistFilter = 'ALL' | 'GAINERS' | 'LOSERS' | 'VOLUME';
 
@@ -135,7 +128,7 @@ export function BinanceMarketTerminal() {
   const quoteQuery = useQuery({
     queryKey: queryKeys.market.quote(selectedSymbol),
     queryFn: ({ signal }) => marketApi.getSnapshot(selectedSymbol, signal),
-    refetchInterval: liveStream.status === 'LIVE' ? false : 1_500,
+    refetchInterval: liveStream.status === 'LIVE' ? 3_000 : 1_500,
   });
 
   const candleRequest = useMemo(() => resolveCandleRequestParams(interval, 150), [interval]);
@@ -158,13 +151,20 @@ export function BinanceMarketTerminal() {
       );
       return reconcileIncomingCandles(prev, next);
     },
-    refetchInterval: interval === '1m' ? 1_500 : 2_500,
+    refetchInterval: candleRefetchIntervalMs(interval),
   });
 
-  const liveCandles = useMemo(
+  const baseLiveCandles = useMemo(
     () => mergeLiveSnapshotIntoCandles(candlesQuery.data, quoteQuery.data),
     [candlesQuery.data, quoteQuery.data],
   );
+
+  const backfill = useHistoricalCandleBackfill({
+    instrumentId: selectedSymbol,
+    interval: candleRequest.interval,
+    liveSeries: baseLiveCandles,
+  });
+  const liveCandles = backfill.series;
 
   const allTickers = useMemo(() => tickersQuery.data?.items ?? [], [tickersQuery.data]);
 
@@ -304,7 +304,7 @@ export function BinanceMarketTerminal() {
   const isPositive24h = displayChangePct >= 0;
 
   return (
-    <div className="mx-auto max-w-7xl space-y-6 px-4 py-8 sm:px-6">
+    <div className="mx-auto max-w-[1520px] space-y-6 px-4 py-8 sm:px-6">
       <section className="border border-[#e5e5e5] bg-white">
         {/* Sembol + 24s Piyasa Metrikleri */}
         <div className="grid grid-cols-2 gap-px border-b border-[#e5e5e5] bg-[#e5e5e5] sm:grid-cols-4 lg:grid-cols-9">
@@ -422,23 +422,11 @@ export function BinanceMarketTerminal() {
                 <span className="mr-1 font-mono text-[11px] font-semibold uppercase tracking-wider text-[#737373]">
                   Periyot:
                 </span>
-                {INTERVALS.map((item) => (
-                  <button
-                    key={item.value}
-                    type="button"
-                    title={item.title}
-                    aria-pressed={interval === item.value}
-                    onClick={() => setIntervalState(item.value)}
-                    className={cn(
-                      'border px-2.5 py-1 font-mono text-xs transition-colors',
-                      interval === item.value
-                        ? 'border-[#0a0a0a] bg-[#0a0a0a] font-semibold text-white'
-                        : 'border-[#e5e5e5] bg-white text-[#525252] hover:border-[#0a0a0a] hover:text-[#0a0a0a]',
-                    )}
-                  >
-                    {item.label}
-                  </button>
-                ))}
+                <ChartTimeframeSelector
+                  value={interval}
+                  onChange={setIntervalState}
+                  inactiveButtonClassName="border-[#e5e5e5] bg-white text-[#525252] hover:border-[#0a0a0a] hover:text-[#0a0a0a]"
+                />
 
                 <span className="mx-1.5 h-4 w-px bg-[#d4d4d4]" aria-hidden="true" />
 
@@ -584,7 +572,7 @@ export function BinanceMarketTerminal() {
             {/* Grafik + Çizim Araçları Alanı */}
             <div className="relative flex-1 p-2">
               {candlesQuery.isLoading ? (
-                <Skeleton className="h-[460px] w-full" />
+                <Skeleton className="h-[620px] w-full" />
               ) : formattedBars.length > 0 ? (
                 <InteractiveChartSurface
                   symbol={selectedSymbol}
@@ -597,11 +585,15 @@ export function BinanceMarketTerminal() {
                   ma7Data={ma7SeriesData}
                   ma25Data={ma25SeriesData}
                   timezone={timezone}
-                  height={460}
+                  height={620}
+                  initialVisibleBars={candleRequest.initialVisibleBars}
+                  hasMoreHistory={backfill.hasMoreHistory}
+                  loadingHistory={backfill.loadingHistory}
+                  onLoadMoreHistory={backfill.loadMoreHistory}
                   containerTestId="landing-binance-chart"
                   onCrosshairTimeChange={handleCrosshairTimeChange}
                   fallbackContent={
-                    <div className="flex h-[460px] flex-col items-center justify-center border border-[#e5e5e5] bg-[#f5f5f5] p-6 text-center font-mono text-xs text-[#0a0a0a]">
+                    <div className="flex h-[620px] flex-col items-center justify-center border border-[#e5e5e5] bg-[#f5f5f5] p-6 text-center font-mono text-xs text-[#0a0a0a]">
                       <TrendingUp className="mb-2 h-6 w-6 text-[#16a34a]" aria-hidden="true" />
                       <div>
                         {selectedSymbol} ({interval}) — {formattedBars.length} doğrulanmış Binance mumu
@@ -611,7 +603,7 @@ export function BinanceMarketTerminal() {
                   }
                 />
               ) : (
-                <div className="flex h-[460px] flex-col items-center justify-center border border-[#e5e5e5] bg-[#f5f5f5] p-6 text-center font-mono text-xs text-[#0a0a0a]">
+                <div className="flex h-[620px] flex-col items-center justify-center border border-[#e5e5e5] bg-[#f5f5f5] p-6 text-center font-mono text-xs text-[#0a0a0a]">
                   <TrendingUp className="mb-2 h-6 w-6 text-[#16a34a]" aria-hidden="true" />
                   <div>{selectedSymbol} ({interval}) için mum verisi bekleniyor.</div>
                 </div>
@@ -620,7 +612,7 @@ export function BinanceMarketTerminal() {
           </div>
 
           {/* Sağ: Canlı Binance Varlık İzleme Listesi (Watchlist) */}
-          <div className="flex h-[590px] flex-col bg-white">
+          <div className="flex h-[520px] flex-col bg-white lg:h-[750px]">
             <div className="space-y-2.5 border-b border-[#e5e5e5] p-3">
               <div className="flex items-center justify-between">
                 <span className="font-mono text-xs font-semibold uppercase tracking-wider text-[#0a0a0a]">

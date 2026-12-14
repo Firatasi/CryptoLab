@@ -21,6 +21,8 @@ describe('LandingPage kompakt footer', () => {
 
     const footer = await waitFor(() => screen.getByRole('contentinfo'));
     expect(within(footer).getByText('CryptoLab')).toBeInTheDocument();
+    const logoImg = within(footer).getByAltText('CryptoLab cL logosu');
+    expect(logoImg).toHaveAttribute('src', '/favicon-cl.svg?v=3');
     expect(within(footer).getByRole('heading', { name: 'Kurumsal' })).toBeInTheDocument();
     expect(within(footer).getByRole('heading', { name: 'Altyapı' })).toBeInTheDocument();
     expect(within(footer).getByRole('link', { name: 'Canlı Grafik' })).toBeInTheDocument();

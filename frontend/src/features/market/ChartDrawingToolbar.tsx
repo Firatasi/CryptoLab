@@ -15,8 +15,10 @@ import {
   MoveHorizontal,
   MoveVertical,
   Paintbrush,
+  Palette,
   Pin,
   Ruler,
+  Shuffle,
   SlidersHorizontal,
   Square,
   Trash2,
@@ -30,6 +32,7 @@ import { cn } from '@/shared/ui/cn';
 import {
   DRAWING_COLORS,
   DRAWING_TOOL_METAS,
+  generateRandomDrawingColor,
   getToolMeta,
   type ActiveDrawingTool,
   type ChartDrawing,
@@ -466,7 +469,7 @@ export function ChartQuickStyleBar({
       </div>
 
       <div className="flex flex-wrap items-center gap-2">
-        {/* Renk Seçimi */}
+        {/* Renk Seçimi + Özel & Rastgele Renk */}
         <div className="flex items-center gap-1" aria-label="Çizim rengi">
           {DRAWING_COLORS.map((c) => (
             <button
@@ -483,6 +486,43 @@ export function ChartQuickStyleBar({
               style={{ backgroundColor: c }}
             />
           ))}
+
+          <label
+            title={`Özel renk seç (${effectiveStyle.color})`}
+            className={cn(
+              'relative inline-flex h-5 cursor-pointer items-center gap-1 border px-1.5 font-mono text-[10px] transition-colors',
+              !DRAWING_COLORS.some((c) => c.toLowerCase() === effectiveStyle.color.toLowerCase())
+                ? 'border-[#0a0a0a] bg-white font-semibold text-[#0a0a0a]'
+                : 'border-[#e5e5e5] bg-white text-[#525252] hover:border-[#0a0a0a]',
+            )}
+          >
+            <Palette className="h-3 w-3 shrink-0" aria-hidden="true" />
+            <span
+              className="h-2.5 w-2.5 shrink-0 border border-black/20"
+              style={{ backgroundColor: effectiveStyle.color }}
+              aria-hidden="true"
+            />
+            <input
+              type="color"
+              data-testid="drawing-custom-color-input"
+              aria-label="Özel renk seç"
+              value={/^#[0-9a-f]{6}$/i.test(effectiveStyle.color) ? effectiveStyle.color : '#2563eb'}
+              onChange={(e) => onChangeStyle({ color: e.target.value })}
+              className="sr-only"
+            />
+          </label>
+
+          <button
+            type="button"
+            data-testid="drawing-random-color-btn"
+            title="Rastgele renk uygula"
+            aria-label="Rastgele renk seç"
+            onClick={() => onChangeStyle({ color: generateRandomDrawingColor(effectiveStyle.color) })}
+            className="inline-flex h-5 items-center gap-1 border border-[#e5e5e5] bg-white px-1.5 font-mono text-[10px] text-[#525252] transition-colors hover:border-[#0a0a0a] hover:text-[#0a0a0a]"
+          >
+            <Shuffle className="h-3 w-3" aria-hidden="true" />
+            <span className="hidden sm:inline">Rastgele</span>
+          </button>
         </div>
 
         <span className="h-3.5 w-px bg-[#d4d4d4]" aria-hidden="true" />

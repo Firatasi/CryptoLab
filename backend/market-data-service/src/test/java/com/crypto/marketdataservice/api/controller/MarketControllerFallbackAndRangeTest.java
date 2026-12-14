@@ -150,4 +150,31 @@ class MarketControllerFallbackAndRangeTest {
             hub.shutdown();
         }
     }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void getCandlesAcceptsAllOfficialBinanceFuturesIntervals() throws Exception {
+        BinanceFuturesStreamHub hub = BinanceFuturesStreamHub.disabled(objectMapper);
+        try {
+            PublicMarketHttp mockPrimaryHttp = Mockito.mock(PublicMarketHttp.class);
+            PublicMarketHttp mockVisionHttp = Mockito.mock(PublicMarketHttp.class);
+            var emptyArray = objectMapper.readTree("[]");
+            Mockito.when(mockPrimaryHttp.get(Mockito.anyString())).thenReturn(emptyArray);
+            MarketController controller = new MarketController(hub, false, mockPrimaryHttp, mockVisionHttp);
+
+            List<String> binanceIntervals = List.of(
+                    "1m", "3m", "5m", "15m", "30m",
+                    "1h", "2h", "4h", "6h", "8h", "12h",
+                    "1d", "3d", "1w", "1M"
+            );
+            for (String iv : binanceIntervals) {
+                Map<String, Object> out = controller.getCandles("BTCUSDT", iv, 120, null, null);
+                assertThat(out.get("interval")).isEqualTo(iv);
+            }
+            Map<String, Object> unknown = controller.getCandles("BTCUSDT", "99z", 120, null, null);
+            assertThat(unknown.get("interval")).isEqualTo("15m");
+        } finally {
+            hub.shutdown();
+        }
+    }
 }

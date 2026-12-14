@@ -88,6 +88,84 @@ class BinanceFuturesStreamHubTest {
         }
     }
 
+    @Test
+    void bookTickerDoesNotOverwriteMarkPriceOrRest24hMetadata() {
+        BinanceFuturesStreamHub hub = BinanceFuturesStreamHub.disabled(objectMapper);
+        try {
+            hub.seedQuote("BTCUSDT", Map.ofEntries(
+                    Map.entry("instrumentId", "BTCUSDT"),
+                    Map.entry("symbol", "BTCUSDT"),
+                    Map.entry("lastPrice", "47069.00"),
+                    Map.entry("markPrice", "47075.50"),
+                    Map.entry("indexPrice", "47099.25"),
+                    Map.entry("bid", "47068.90"),
+                    Map.entry("ask", "47069.00"),
+                    Map.entry("fundingRate", "0.00002503"),
+                    Map.entry("priceChange", "-842.80"),
+                    Map.entry("priceChangePercent", "-1.759"),
+                    Map.entry("high24h", "48166.20"),
+                    Map.entry("low24h", "46560.50"),
+                    Map.entry("volume24h", "181231.623"),
+                    Map.entry("quoteVolume24h", "8574072718.61"),
+                    Map.entry("quality", "FRESH")
+            ));
+
+            assertThat(hub.hasQuoteMetadata("BTCUSDT")).isTrue();
+
+            hub.handleSymbolStreamFrame("BTCUSDT", """
+                    {"stream":"btcusdt@bookTicker","data":{"s":"BTCUSDT","b":"47063.50","a":"47063.60","E":1797262675000}}
+                    """);
+
+            Map<String, Object> q = hub.latestLiveQuote("BTCUSDT", 5_000L);
+            assertThat(q).isNotNull();
+            assertThat(q.get("bid")).isEqualTo("47063.50");
+            assertThat(q.get("ask")).isEqualTo("47063.60");
+            assertThat(q.get("lastPrice")).isEqualTo("47069.00");
+            assertThat(q.get("markPrice")).isEqualTo("47075.50");
+            assertThat(q.get("indexPrice")).isEqualTo("47099.25");
+            assertThat(q.get("priceChangePercent")).isEqualTo("-1.759");
+            assertThat(q.get("quoteVolume24h")).isEqualTo("8574072718.61");
+
+            List<Map<String, Object>> base = List.of(
+                    Map.of(
+                            "symbol", "BTCUSDT",
+                            "lastPrice", "47068.00",
+                            "priceChangePercent", "-1.759",
+                            "quoteVolume", "8574072718.61"
+                    )
+            );
+            hub.handleSymbolStreamFrame("BTCUSDT", """
+                    {"stream":"btcusdt@trade","data":{"e":"trade","s":"BTCUSDT","p":"47106.50","E":1797264738493}}
+                    """);
+            hub.refreshFromRest("BTCUSDT", Map.ofEntries(
+                    Map.entry("lastPrice", "47090.00"),
+                    Map.entry("markPrice", "47112.20"),
+                    Map.entry("indexPrice", "47135.00"),
+                    Map.entry("fundingRate", "0.00003100"),
+                    Map.entry("priceChange", "-700.00"),
+                    Map.entry("priceChangePercent", "-1.45"),
+                    Map.entry("high24h", "48200.00"),
+                    Map.entry("low24h", "46500.00"),
+                    Map.entry("volume24h", "190000.0"),
+                    Map.entry("quoteVolume24h", "8900000000.00")
+            ));
+
+            Map<String, Object> refreshed = hub.latestLiveQuote("BTCUSDT", 5_000L);
+            assertThat(refreshed).isNotNull();
+            assertThat(refreshed.get("lastPrice")).isEqualTo("47106.50");
+            assertThat(refreshed.get("markPrice")).isEqualTo("47112.20");
+            assertThat(refreshed.get("priceChangePercent")).isEqualTo("-1.45");
+
+            List<Map<String, Object>> overlaid = hub.overlayTickers(base);
+            assertThat(overlaid.get(0).get("lastPrice")).isEqualTo("47106.50");
+            assertThat(overlaid.get(0).get("markPrice")).isEqualTo("47112.20");
+            assertThat(overlaid.get(0).get("priceChangePercent")).isEqualTo("-1.759");
+            assertThat(overlaid.get(0).get("quoteVolume")).isEqualTo("8574072718.61");
+        } finally {
+            hub.shutdown();
+        }
+    }
+
     private static final class RecordingSseEmitter extends SseEmitter {
         final List<List<String>> sentPayloads = new ArrayList<>();
 

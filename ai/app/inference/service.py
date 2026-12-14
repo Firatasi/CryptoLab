@@ -237,6 +237,7 @@ class ModelService:
             primary_bars = q_in["primary_bars"]
             context_bars = q_in.get("context_bars", [])
             funding_rate = float(q_in.get("funding_rate", 0.0))
+            spread_bps = float(q_in.get("spread_bps", 0.0))
             content_hash = str(q_in["content_hash"])
             symbol = str(q_in.get("symbol", ""))
         else:
@@ -252,6 +253,7 @@ class ModelService:
                 content_hash = self.datasets.dataset_hash(request.marketDatasetId)
             context_bars = []
             funding_rate = 0.0
+            spread_bps = 0.0
             symbol = ""
 
         f = build_quant_features(
@@ -268,6 +270,8 @@ class ModelService:
         summary = dict(f.summary)
         if symbol:
             summary["symbol"] = symbol
+        if spread_bps > 0.0:
+            summary["spreadBps"] = round(spread_bps, 2)
 
         quality = f.quality
         reasons = list(f.reason_codes)

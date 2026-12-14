@@ -99,6 +99,7 @@ public class SimulationMarketCatalog {
     private final ObjectMapper objectMapper;
     private final String marketBaseUrl;
     private final JdbcTemplate jdbc;
+    private final boolean directBinanceFallback;
     private final Map<UUID, CachedMarkPrice> livePriceCache = new ConcurrentHashMap<>();
     private volatile long catalogLoadedAtMs = 0L;
     private volatile long catalogAttemptedAtMs = 0L;
@@ -113,18 +114,28 @@ public class SimulationMarketCatalog {
             ObjectMapper objectMapper,
             String marketBaseUrl
     ) {
-        this(objectMapper, marketBaseUrl, null);
+        this(objectMapper, marketBaseUrl, null, false);
+    }
+
+    public SimulationMarketCatalog(
+            ObjectMapper objectMapper,
+            String marketBaseUrl,
+            @Nullable JdbcTemplate jdbc
+    ) {
+        this(objectMapper, marketBaseUrl, jdbc, false);
     }
 
     @Autowired
     public SimulationMarketCatalog(
             ObjectMapper objectMapper,
             @Value("${market.base-url:http://127.0.0.1:8082}") String marketBaseUrl,
-            @Nullable JdbcTemplate jdbc
+            @Nullable JdbcTemplate jdbc,
+            @Value("${simulation.market.direct-binance-fallback:true}") boolean directBinanceFallback
     ) {
         this.objectMapper = objectMapper;
         this.marketBaseUrl = marketBaseUrl;
         this.jdbc = jdbc;
+        this.directBinanceFallback = directBinanceFallback;
     }
 
     public void ensureSymbolTable() {
@@ -285,22 +296,7 @@ public class SimulationMarketCatalog {
             var resp = httpClient.send(req, HttpResponse.BodyHandlers.ofString());
             if (resp.statusCode() == 200) {
                 JsonNode root = objectMapper.readTree(resp.body());
-                BigDecimal bid = parsePositiveDecimal(root.path("bid").asText(""));
-                BigDecimal ask = parsePositiveDecimal(root.path("ask").asText(""));
-                BigDecimal midpoint = (bid != null && ask != null)
-                        ? bid.add(ask).divide(BigDecimal.valueOf(2), Math.max(bid.scale(), ask.scale()) + 2, RoundingMode.HALF_UP).stripTrailingZeros()
-                        : null;
-                BigDecimal mark = parsePositiveDecimal(root.path("markPrice").asText(""));
-                BigDecimal last = parsePositiveDecimal(root.path("lastPrice").asText(""));
-                BigDecimal candidate = mark != null ? mark : last;
-                if (candidate != null && bid != null && ask != null) {
-                    BigDecimal lowGuard = bid.min(ask).multiply(new BigDecimal("0.999"));
-                    BigDecimal highGuard = bid.max(ask).multiply(new BigDecimal("1.001"));
-                    if (candidate.compareTo(lowGuard) < 0 || candidate.compareTo(highGuard) > 0) {
-                        candidate = midpoint;
-                    }
-                }
-                BigDecimal live = candidate != null ? candidate : midpoint;
+                BigDecimal live = parseQuotePriceFromJson(root);
                 if (live != null && live.signum() > 0) {
                     livePriceCache.put(instrumentId, new CachedMarkPrice(nowMs, live));
                     return Optional.of(live);
@@ -308,7 +304,47 @@ public class SimulationMarketCatalog {
             }
         } catch (Exception ignored) {
         }
+        // Yedek: yerel market-data-service kısa süreli erişilemezse doğrudan Binance USD-M Futures mark fiyatı çek
+        if (directBinanceFallback && marketBaseUrl != null && !marketBaseUrl.contains(":1")) {
+            try {
+                var fapiReq = HttpRequest.newBuilder()
+                        .uri(URI.create("https://fapi.binance.com/fapi/v1/premiumIndex?symbol="
+                                + URLEncoder.encode(symbol, StandardCharsets.UTF_8)))
+                        .timeout(Duration.ofMillis(2000))
+                        .GET()
+                        .build();
+                var fapiResp = httpClient.send(fapiReq, HttpResponse.BodyHandlers.ofString());
+                if (fapiResp.statusCode() == 200) {
+                    JsonNode fapiRoot = objectMapper.readTree(fapiResp.body());
+                    BigDecimal mark = parsePositiveDecimal(fapiRoot.path("markPrice").asText(""));
+                    if (mark != null && mark.signum() > 0) {
+                        livePriceCache.put(instrumentId, new CachedMarkPrice(nowMs, mark));
+                        return Optional.of(mark);
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+        }
         return Optional.empty();
+    }
+
+    private static BigDecimal parseQuotePriceFromJson(JsonNode root) {
+        BigDecimal bid = parsePositiveDecimal(root.path("bid").asText(""));
+        BigDecimal ask = parsePositiveDecimal(root.path("ask").asText(""));
+        BigDecimal midpoint = (bid != null && ask != null)
+                ? bid.add(ask).divide(BigDecimal.valueOf(2), Math.max(bid.scale(), ask.scale()) + 2, RoundingMode.HALF_UP).stripTrailingZeros()
+                : null;
+        BigDecimal mark = parsePositiveDecimal(root.path("markPrice").asText(""));
+        BigDecimal last = parsePositiveDecimal(root.path("lastPrice").asText(""));
+        BigDecimal candidate = mark != null ? mark : last;
+        if (candidate != null && bid != null && ask != null) {
+            BigDecimal lowGuard = bid.min(ask).multiply(new BigDecimal("0.999"));
+            BigDecimal highGuard = bid.max(ask).multiply(new BigDecimal("1.001"));
+            if (candidate.compareTo(lowGuard) < 0 || candidate.compareTo(highGuard) > 0) {
+                candidate = midpoint;
+            }
+        }
+        return candidate != null ? candidate : midpoint;
     }
 
     private static BigDecimal parsePositiveDecimal(String raw) {
@@ -506,11 +542,20 @@ public class SimulationMarketCatalog {
     private static long intervalToMillis(String interval) {
         return switch (interval) {
             case "1m" -> 60_000L;
+            case "3m" -> 180_000L;
             case "5m" -> 300_000L;
             case "15m" -> 900_000L;
+            case "30m" -> 1_800_000L;
             case "1h" -> 3_600_000L;
+            case "2h" -> 7_200_000L;
             case "4h" -> 14_400_000L;
+            case "6h" -> 21_600_000L;
+            case "8h" -> 28_800_000L;
+            case "12h" -> 43_200_000L;
             case "1d" -> 86_400_000L;
+            case "3d" -> 259_200_000L;
+            case "1w" -> 604_800_000L;
+            case "1M" -> 2_592_000_000L;
             default -> 60_000L;
         };
     }

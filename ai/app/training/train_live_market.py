@@ -53,12 +53,12 @@ SEEN_SYMBOLS: tuple[str, ...] = (
     "LINKUSDT",
     "SUIUSDT",
 )
-UNSEEN_SYMBOLS: tuple[str, ...] = ("DOTUSDT", "LTCUSDT")
+UNSEEN_SYMBOLS: tuple[str, ...] = ("DOTUSDT", "LTCUSDT", "NEARUSDT")
 ALL_HORIZONS: tuple[int, ...] = (60, 900, 3600, 86400, 604800)
 
 INTERVAL_FETCH_DEPTHS: dict[str, int] = {
-    "1m": 4500,   # ~3.1 days
-    "15m": 6000,  # ~62.5 days (~2.1 months)
+    "1m": 18000,  # ~12.5 days
+    "15m": 7500,  # ~78.1 days (~2.6 months)
     "1h": 6000,   # ~250 days (~8.3 months)
     "4h": 3500,   # ~583 days (~19.4 months)
     "1d": 1500,   # ~4.1 years
@@ -69,19 +69,19 @@ BINANCE_FAPI_FUNDING = "https://fapi.binance.com/fapi/v1/fundingRate"
 LOCAL_MARKET_DATA_URL = "http://127.0.0.1:8082"
 
 ESTIMATED_ROUND_TRIP_FEE_LOG = 0.0012  # ~12 bps round-trip taker + slippage
-TRIPLE_BARRIER_TP_ATR = 2.80
-TRIPLE_BARRIER_SL_ATR = 1.65
+TRIPLE_BARRIER_TP_ATR = 3.33
+TRIPLE_BARRIER_SL_ATR = 1.80  # Matches AdaptiveNumericPolicy v4 1.80x SL / 1.85 R:R
 TRIPLE_BARRIER_MAX_HOLD_BARS: dict[int, int] = {
-    60: 24,
-    900: 18,
-    3600: 18,
-    86400: 16,
-    604800: 14,
+    60: 45,
+    900: 24,
+    3600: 20,
+    86400: 18,
+    604800: 16,
 }
 HORIZON_MIN_SL_PCT: dict[int, float] = {
-    60: 0.0028,
-    900: 0.0045,
-    3600: 0.0070,
+    60: 0.0036,
+    900: 0.0048,
+    3600: 0.0072,
     86400: 0.0125,
     604800: 0.0220,
 }
@@ -112,6 +112,34 @@ def _clip(val: float, low: float, high: float) -> float:
     return max(low, min(high, val))
 
 
+def _get_json_with_retry(
+    http: httpx.Client,
+    url: str,
+    params: dict[str, Any],
+    attempts: int = 5,
+) -> Any:
+    import time
+
+    last_err: Exception | None = None
+    for idx in range(attempts):
+        try:
+            resp = http.get(url, params=params)
+            if resp.status_code in (418, 429) or resp.status_code >= 500:
+                retry_after = float(resp.headers.get("Retry-After", "0") or "0")
+                delay = max(retry_after, min(8.0, 0.8 * (2**idx)))
+                time.sleep(delay)
+                continue
+            resp.raise_for_status()
+            return resp.json()
+        except Exception as err:
+            last_err = err
+            if idx + 1 < attempts:
+                time.sleep(min(8.0, 0.8 * (2**idx)))
+    if last_err is not None:
+        raise last_err
+    return []
+
+
 def _utc_from_ms(ms: int) -> datetime:
     return datetime.fromtimestamp(ms / 1000.0, tz=timezone.utc)
 
@@ -138,9 +166,7 @@ def _fetch_binance_klines(
             params: dict[str, Any] = {"symbol": symbol, "interval": interval, "limit": max(batch_limit, 200)}
             if end_time_ms is not None:
                 params["endTime"] = end_time_ms
-            resp = http.get(BINANCE_FAPI_KLINES, params=params)
-            resp.raise_for_status()
-            batch = resp.json()
+            batch = _get_json_with_retry(http, BINANCE_FAPI_KLINES, params)
             if not batch:
                 break
             added = 0
@@ -152,8 +178,10 @@ def _fetch_binance_klines(
                     added += 1
             oldest_open_ms = int(batch[0][0])
             end_time_ms = oldest_open_ms - 1
-            if len(batch) < 1500 or added == 0:
+            if len(batch) < max(batch_limit, 200) or added == 0:
                 break
+            import time as _time
+            _time.sleep(0.05)
     finally:
         if own_client:
             http.close()
@@ -218,9 +246,7 @@ def _fetch_binance_funding(
             params: dict[str, Any] = {"symbol": symbol, "limit": 1000}
             if end_ms is not None:
                 params["endTime"] = end_ms
-            resp = http.get(BINANCE_FAPI_FUNDING, params=params)
-            resp.raise_for_status()
-            batch = resp.json()
+            batch = _get_json_with_retry(http, BINANCE_FAPI_FUNDING, params)
             if not batch:
                 break
             for item in batch:
@@ -295,10 +321,10 @@ def load_candles(
     target_limit = limit or INTERVAL_FETCH_DEPTHS.get(interval, 1500)
     try:
         bars = _fetch_binance_klines(symbol, interval, limit=target_limit, client=client)
-        if len(bars) >= 150:
+        if len(bars) >= 60:
             return bars
-    except Exception:
-        pass
+    except Exception as exc:
+        print(f"[fetch-warn] {symbol} {interval} Binance fetch failed ({exc}), trying local fallback", flush=True)
     return _fetch_local_klines(symbol, interval, limit=min(target_limit, 300))
 
 
@@ -320,10 +346,10 @@ def _simulate_side_barrier(
     min_sl_pct: float = 0.0018,
 ) -> tuple[int, float]:
     """Evaluates Triple-Barrier outcome with pessimistic SL-first intrabar tie-break and 12bps fee."""
-    is_short_horizon = min_sl_pct <= 0.0030
-    sl_atr_mult = 1.50 if is_short_horizon else TRIPLE_BARRIER_SL_ATR
+    sl_atr_mult = TRIPLE_BARRIER_SL_ATR
     sl_frac = max(sl_atr_mult * atr_pct, min_sl_pct)
-    tp_frac = max(1.68 * sl_frac, 3.80 * ESTIMATED_ROUND_TRIP_FEE_LOG)
+    tp_r_target = TRIPLE_BARRIER_TP_ATR / max(TRIPLE_BARRIER_SL_ATR, 1e-6)
+    tp_frac = max(tp_r_target * sl_frac, 4.00 * ESTIMATED_ROUND_TRIP_FEE_LOG)
     tp_r = tp_frac / sl_frac
     fee_r = ESTIMATED_ROUND_TRIP_FEE_LOG / sl_frac
 
@@ -383,7 +409,7 @@ def _build_horizon_panel_rows(
         prices = {b.close_time: b.close for b in primary}
         dataset_hash = f"offline:{sym}:{p_int}"
 
-        label_horizon_seconds = horizon if horizon <= 60 else int(cfg["primary_seconds"]) * int(cfg["target_bars"])
+        label_horizon_seconds = int(cfg["primary_seconds"]) * int(cfg["target_bars"])
         limit_idx = len(primary) - max_hold
         for i in range(65, limit_idx, stride):
             as_of = primary[i].close_time
@@ -651,19 +677,22 @@ def _fit_validated_logistic_head(
 
 
 def _fit_validated_gbdt_classifier(
-    x_train: np.ndarray,
-    y_train: np.ndarray,
-    x_val: np.ndarray,
-    y_val: np.ndarray,
-) -> tuple[HistGradientBoostingClassifier, dict[str, Any]]:
-    min_leaf = max(15, min(90, len(x_train) // 45))
+    x_fit: np.ndarray,
+    y_fit: np.ndarray,
+    x_calib: np.ndarray,
+    y_calib: np.ndarray,
+) -> tuple[HistGradientBoostingClassifier, dict[str, Any], dict[str, Any]]:
+    """Trains regularized Triple-Barrier GBDT classifier and fits Platt scaling strictly on causal calib split."""
+    min_leaf = max(24, min(220, len(x_fit) // 45))
     candidates = [
-        {"max_iter": 60, "learning_rate": 0.05, "max_depth": 3, "max_leaf_nodes": 9, "l2_regularization": 8.0},
-        {"max_iter": 80, "learning_rate": 0.04, "max_depth": 3, "max_leaf_nodes": 11, "l2_regularization": 22.0},
+        {"max_iter": 45, "learning_rate": 0.035, "max_depth": 2, "max_leaf_nodes": 4, "l2_regularization": 36.0},
+        {"max_iter": 65, "learning_rate": 0.035, "max_depth": 2, "max_leaf_nodes": 5, "l2_regularization": 22.0},
+        {"max_iter": 80, "learning_rate": 0.030, "max_depth": 3, "max_leaf_nodes": 6, "l2_regularization": 32.0},
     ]
     best_brier = float("inf")
     best_clf: HistGradientBoostingClassifier | None = None
     best_platt: list[float] = [1.0, 0.0]
+    best_cfg: dict[str, Any] = candidates[0]
 
     for cfg in candidates:
         clf = HistGradientBoostingClassifier(
@@ -671,22 +700,25 @@ def _fit_validated_gbdt_classifier(
             early_stopping=False,
             random_state=42,
             **cfg,
-        ).fit(x_train, y_train)
+        ).fit(x_fit, y_fit)
         exported_raw = _export_gbdt(clf)
-        val_logits = np.asarray([eval_gbdt_raw(exported_raw, row) for row in x_val.tolist()], dtype=np.float64)
-        platt = _fit_platt_scaler(val_logits, y_val)
+        cal_logits = np.asarray([eval_gbdt_raw(exported_raw, row) for row in x_calib.tolist()], dtype=np.float64)
+        platt = _fit_platt_scaler(cal_logits, y_calib)
         probs = np.asarray(
-            [1.0 / (1.0 + math.exp(-_clip(platt[0] * lg + platt[1], -20.0, 20.0))) for lg in val_logits],
+            [1.0 / (1.0 + math.exp(-_clip(platt[0] * lg + platt[1], -20.0, 20.0))) for lg in cal_logits],
             dtype=np.float64,
         )
-        brier = float(np.mean((probs - y_val) ** 2))
+        brier = float(np.mean((probs - y_calib) ** 2))
         if brier < best_brier:
             best_brier = brier
             best_clf = clf
             best_platt = platt
+            best_cfg = dict(cfg)
 
     assert best_clf is not None
-    return best_clf, _export_gbdt(best_clf, platt=best_platt)
+    best_cfg["min_samples_leaf"] = min_leaf
+    best_cfg["platt"] = best_platt
+    return best_clf, _export_gbdt(best_clf, platt=best_platt), best_cfg
 
 
 def _evaluate_quant_strategy(
@@ -723,16 +755,40 @@ def _evaluate_quant_strategy(
         conf = float(res["summaryExtras"]["signalConfidence"])
         ev_r = float(res["summaryExtras"].get("barrierEvR", 0.0))
         codes = set(res["reasonCodes"])
-        htf_ok = True if horizon > 3600 else ("HTF_TREND_CONFIRMED" in codes or "TRIPLE_CONFLUENCE_CONFIRMED" in codes)
+        min_conf = 0.58 if horizon <= 60 else 0.60
+        min_ev = 0.02
+        min_move = (
+            max(ESTIMATED_ROUND_TRIP_FEE_LOG * 0.65, 0.00080)
+            if horizon <= 60
+            else max(ESTIMATED_ROUND_TRIP_FEE_LOG * 2.75, 0.0030 if horizon <= 900 else 0.0040)
+        )
+        abs_move = abs(math.expm1(pred_ret))
+        htf_ok = (
+            True
+            if (horizon > 3600 or horizon <= 60)
+            else (
+                "HTF_TREND_CONFIRMED" in codes
+                or ("TRIPLE_CONFLUENCE_CONFIRMED" in codes and conf >= 0.66)
+            )
+        )
+        htf_blocked = (
+            ("HTF_COUNTER_TREND" in codes and "ORDER_FLOW_DIVERGENCE" in codes)
+            or (
+                horizon > 60
+                and "HTF_COUNTER_TREND" in codes
+                and not ("TRIPLE_CONFLUENCE_CONFIRMED" in codes and conf >= 0.66)
+            )
+        )
         if (
-            conf >= 0.60
-            and ev_r >= 0.02
+            conf >= min_conf
+            and ev_r >= min_ev
+            and abs_move >= min_move
             and htf_ok
             and "LOW_CONFIDENCE" not in codes
             and "CHOPPY_REGIME" not in codes
             and "VOLATILITY_REGIME_UNSAFE" not in codes
             and "MEAN_REVERSION_EXHAUSTION" not in codes
-            and "HTF_COUNTER_TREND" not in codes
+            and not htf_blocked
         ):
             pred_sign = 1.0 if pred_ret >= 0.0 else -1.0
             realized = pred_sign * s.y
@@ -877,7 +933,35 @@ def train_horizon_model(
 
     logit_pipe, exported_logit, best_c = _fit_validated_logistic_head(x_aug, y_bin_aug, x_val, y_bin_val)
 
-    # 3. Verify pure-Python stdlib tree parity against sklearn (< 1e-5 tolerance) for BOTH ensembles
+    # 3. Also train dual Platt-calibrated Triple-Barrier win classifiers on unmirrored panel rows (internal purged calib split)
+    train_times = sorted(s.decision_time for s in train_s)
+    calib_start = train_times[int(len(train_times) * 0.78)]
+    fit_sub = [s for s in train_s if s.label_end < calib_start]
+    cal_sub = [s for s in train_s if s.decision_time >= calib_start]
+    has_dual_clf = False
+    gbdt_long_clf = None
+    gbdt_short_clf = None
+    exported_long_win: dict[str, Any] | None = None
+    exported_short_win: dict[str, Any] | None = None
+    gbdt_long_cfg: dict[str, Any] | None = None
+    gbdt_short_cfg: dict[str, Any] | None = None
+    if len(fit_sub) >= 120 and len(cal_sub) >= 40:
+        x_fit_sub = np.asarray([s.x for s in fit_sub], dtype=np.float64)
+        y_long_fit = np.asarray([meta_map[(s.family, s.decision_time)].y_long_win for s in fit_sub], dtype=np.int32)
+        y_short_fit = np.asarray([meta_map[(s.family, s.decision_time)].y_short_win for s in fit_sub], dtype=np.int32)
+        x_cal_sub = np.asarray([s.x for s in cal_sub], dtype=np.float64)
+        y_long_cal = np.asarray([meta_map[(s.family, s.decision_time)].y_long_win for s in cal_sub], dtype=np.int32)
+        y_short_cal = np.asarray([meta_map[(s.family, s.decision_time)].y_short_win for s in cal_sub], dtype=np.int32)
+        if len(np.unique(y_long_fit)) >= 2 and len(np.unique(y_short_fit)) >= 2 and len(np.unique(y_long_cal)) >= 2 and len(np.unique(y_short_cal)) >= 2:
+            gbdt_long_clf, exported_long_win, gbdt_long_cfg = _fit_validated_gbdt_classifier(
+                x_fit_sub, y_long_fit, x_cal_sub, y_long_cal
+            )
+            gbdt_short_clf, exported_short_win, gbdt_short_cfg = _fit_validated_gbdt_classifier(
+                x_fit_sub, y_short_fit, x_cal_sub, y_short_cal
+            )
+            has_dual_clf = True
+
+    # 4. Verify pure-Python stdlib tree parity against sklearn (< 1e-5 tolerance)
     check_rows = x_val[: min(64, len(x_val))]
     sk_edge = gbdt_reg.predict(check_rows)
     py_edge = np.asarray([eval_gbdt_raw(exported_edge, r) for r in check_rows.tolist()], dtype=np.float64)
@@ -889,7 +973,20 @@ def train_horizon_model(
     if float(np.max(np.abs(sk_bar - py_bar))) > 1e-5:
         raise RuntimeError(f"TREE_PARITY_FAILED barrierDiff horizon={horizon}")
 
-    # 4. Compute scale-invariant validation stds & select clean convex ensemble weight preset on validation
+    if has_dual_clf and gbdt_long_clf is not None and gbdt_short_clf is not None and exported_long_win is not None and exported_short_win is not None:
+        # Raw logit parity before Platt scaling against decision_function (predict_proba logit)
+        exp_long_no_platt = {k: v for k, v in exported_long_win.items() if k != "platt"}
+        exp_short_no_platt = {k: v for k, v in exported_short_win.items() if k != "platt"}
+        sk_long_p = gbdt_long_clf.predict_proba(check_rows)[:, 1]
+        py_long_p = np.asarray([eval_gbdt_prob(exp_long_no_platt, r) for r in check_rows.tolist()], dtype=np.float64)
+        if float(np.max(np.abs(sk_long_p - py_long_p))) > 1e-5:
+            raise RuntimeError(f"TREE_PARITY_FAILED longWin horizon={horizon}")
+        sk_short_p = gbdt_short_clf.predict_proba(check_rows)[:, 1]
+        py_short_p = np.asarray([eval_gbdt_prob(exp_short_no_platt, r) for r in check_rows.tolist()], dtype=np.float64)
+        if float(np.max(np.abs(sk_short_p - py_short_p))) > 1e-5:
+            raise RuntimeError(f"TREE_PARITY_FAILED shortWin horizon={horizon}")
+
+    # 5. Compute scale-invariant validation stds & select clean convex ensemble weight preset on validation
     v_edge = gbdt_reg.predict(x_val)
     v_bar = gbdt_bar.predict(x_val)
     v_lin = logit_pipe.decision_function(x_val)
@@ -931,7 +1028,7 @@ def train_horizon_model(
     med_sl = max(TRIPLE_BARRIER_SL_ATR * med_atr, min_sl_pct)
     fee_r_est = round(_clip(ESTIMATED_ROUND_TRIP_FEE_LOG / max(med_sl, 0.0018), 0.02, 0.50), 4)
 
-    artifact = {
+    sym_artifact = {
         "format": "quant-horizon-v4",
         "featureVersion": QUANT_FEATURE_VERSION,
         "featureNames": list(QUANT_FEATURE_NAMES),
@@ -972,7 +1069,42 @@ def train_horizon_model(
         "domainMax": d_max,
     }
 
-    val_eval = _evaluate_quant_strategy(artifact, val_s, meta_map, horizon)
+    artifact = sym_artifact
+    selected_arch = "symmetric_barrier_ensemble"
+    val_eval = _evaluate_quant_strategy(sym_artifact, val_s, meta_map, horizon)
+
+    if has_dual_clf and exported_long_win is not None and exported_short_win is not None:
+        dual_artifact = {
+            **sym_artifact,
+            "gbdtBarrierDiff": None,
+            "gbdtLongWin": exported_long_win,
+            "gbdtShortWin": exported_short_win,
+            "gbdtLongConfig": gbdt_long_cfg,
+            "gbdtShortConfig": gbdt_short_cfg,
+            "calibrationVersion": f"walkforward-dual-platt-v4-h{horizon}",
+        }
+        val_dual = _evaluate_quant_strategy(dual_artifact, val_s, meta_map, horizon)
+
+        def _val_objective(ev: dict[str, Any]) -> float:
+            n_sig = int(ev.get("gatedSignals", 0))
+            pf = float(ev.get("barrierProfitFactor", 0.0))
+            exp_r = float(ev.get("barrierNetExpectancyR", -1.0))
+            hit = float(ev.get("gatedHitRate", 0.0))
+            acc = float(ev.get("rawDirectionalAccuracy", 0.5))
+            if n_sig >= 12:
+                return pf * min(1.0, n_sig / 24.0) + 0.65 * exp_r + 0.35 * (hit - 0.5)
+            return 0.4 * (acc - 0.5) + 0.1 * (n_sig / 12.0) - 0.5
+
+        dual_raw_acc_ok = True if horizon >= 900 else float(val_dual.get("rawDirectionalAccuracy", 0.0)) >= 0.495
+        if (
+            int(val_dual.get("gatedSignals", 0)) >= 20
+            and dual_raw_acc_ok
+            and _val_objective(val_dual) > _val_objective(val_eval)
+        ):
+            artifact = dual_artifact
+            val_eval = val_dual
+            selected_arch = "dual_calibrated_classifiers"
+
     seen_eval = _evaluate_quant_strategy(artifact, splits["seen_test"], meta_map, horizon)
     unseen_eval = _evaluate_quant_strategy(artifact, splits["unseen_test"], meta_map, horizon)
 
@@ -995,6 +1127,7 @@ def train_horizon_model(
 
     report = {
         "horizonSeconds": horizon,
+        "architecture": selected_arch,
         "primaryInterval": HORIZON_TIMEFRAMES[horizon]["primary_interval"],
         "contextInterval": HORIZON_TIMEFRAMES[horizon]["context_interval"],
         "selectedAlpha": best_alpha,
@@ -1033,14 +1166,14 @@ def run_training(artifacts_dir: str | Path | None = None) -> dict[str, Any]:
 
     def _fetch_symbol_bundle(sym: str) -> tuple[str, tuple[list[datetime], list[float]], dict[str, list[Candle]]]:
         sym_bars: dict[str, list[Candle]] = {}
-        with httpx.Client(timeout=15.0) as client:
-            fund = _fetch_binance_funding(sym, client=client, pages=4)
+        with httpx.Client(timeout=25.0) as client:
+            fund = _fetch_binance_funding(sym, client=client, pages=6)
             for interval in sorted_intervals:
                 target = INTERVAL_FETCH_DEPTHS.get(interval, 1500)
                 sym_bars[interval] = load_candles(sym, interval, limit=target, client=client)
         return sym, fund, sym_bars
 
-    with ThreadPoolExecutor(max_workers=6) as pool:
+    with ThreadPoolExecutor(max_workers=2) as pool:
         futures = [pool.submit(_fetch_symbol_bundle, sym) for sym in all_symbols]
         for fut in as_completed(futures):
             sym, fund, sym_bars = fut.result()
@@ -1064,7 +1197,8 @@ def run_training(artifacts_dir: str | Path | None = None) -> dict[str, Any]:
         st = report["seenTest"]
         ut = report["unseenTest"]
         print(
-            f"[train h={h}] alpha={artifact['ridgeAlpha']} logC={artifact['logisticC']} "
+            f"[train h={h}] arch={report['architecture']} alpha={artifact['ridgeAlpha']} logC={artifact['logisticC']} "
+            f"valPF={report['validation'].get('barrierProfitFactor')} "
             f"seenAcc={st.get('rawDirectionalAccuracy')} seenGatedAcc={st.get('gatedHitRate')} "
             f"seenPF={st.get('barrierProfitFactor')} seenEV_R={st.get('barrierNetExpectancyR')} "
             f"unseenPF={ut.get('barrierProfitFactor')} unseenEV_R={ut.get('barrierNetExpectancyR')} "

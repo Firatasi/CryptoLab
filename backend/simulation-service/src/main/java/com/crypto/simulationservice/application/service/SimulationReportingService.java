@@ -78,6 +78,53 @@ public class SimulationReportingService {
 
     private record SettlementOutcome(BigDecimal closingFee, BigDecimal insurance, BigDecimal realizedPnl) {}
 
+    public record ManualCloseResult(
+            UUID positionId,
+            UUID sessionId,
+            UUID instrumentId,
+            String symbol,
+            String side,
+            boolean partial,
+            BigDecimal closedQuantity,
+            BigDecimal remainingQuantity,
+            BigDecimal exitPrice,
+            BigDecimal grossPnl,
+            BigDecimal openFee,
+            BigDecimal closingFee,
+            BigDecimal funding,
+            BigDecimal realizedNetPnl,
+            BigDecimal insurance,
+            Instant closedAt,
+            String exitReason
+    ) {}
+
+    public record ClosedTradeItem(
+            String id,
+            UUID positionId,
+            UUID sessionId,
+            UUID instrumentId,
+            String symbol,
+            String side,
+            String status,
+            BigDecimal quantity,
+            BigDecimal entryPrice,
+            BigDecimal closePrice,
+            Integer horizonSeconds,
+            String expiryPolicy,
+            Instant deadlineAt,
+            Instant openedAt,
+            Instant closedAt,
+            String exitReason,
+            boolean earlyClosed,
+            BigDecimal realizedPnl,
+            BigDecimal openFee,
+            BigDecimal closeFee,
+            BigDecimal totalFees,
+            BigDecimal signedFunding,
+            BigDecimal liquidationFees,
+            BigDecimal netRealizedPnl
+    ) {}
+
     public record SessionSnapshot(
             UUID sessionId,
             UUID ownerId,
@@ -127,7 +174,8 @@ public class SimulationReportingService {
             BigDecimal settledFunding,
             Instant openedAt,
             Instant deadlineAt,
-            String expiryPolicy
+            String expiryPolicy,
+            long version
     ) {}
 
     private record PlannedExit(
@@ -202,6 +250,34 @@ public class SimulationReportingService {
                     updated_at timestamptz NOT NULL DEFAULT now()
                 )
                 """);
+        jdbc.execute("""
+                CREATE TABLE IF NOT EXISTS position_exit_reasons (
+                    position_id uuid PRIMARY KEY REFERENCES positions(id),
+                    exit_reason text NOT NULL DEFAULT 'CLOSED',
+                    closed_q numeric(38,18),
+                    updated_at timestamptz NOT NULL DEFAULT now()
+                )
+                """);
+        jdbc.execute("""
+                CREATE TABLE IF NOT EXISTS position_partial_closes (
+                    id uuid PRIMARY KEY,
+                    session_id uuid NOT NULL REFERENCES simulation_sessions(id),
+                    position_id uuid NOT NULL REFERENCES positions(id),
+                    instrument_id uuid NOT NULL,
+                    symbol text NOT NULL,
+                    side text NOT NULL,
+                    close_q numeric(38,18) NOT NULL,
+                    entry_price numeric(38,18) NOT NULL,
+                    close_price numeric(38,18) NOT NULL,
+                    open_fee numeric(38,18) NOT NULL DEFAULT 0,
+                    close_fee numeric(38,18) NOT NULL DEFAULT 0,
+                    gross_pnl numeric(38,18) NOT NULL DEFAULT 0,
+                    funding numeric(38,18) NOT NULL DEFAULT 0,
+                    net_pnl numeric(38,18) NOT NULL DEFAULT 0,
+                    exit_reason text NOT NULL DEFAULT 'PARTIAL_CLOSE',
+                    closed_at timestamptz NOT NULL DEFAULT now()
+                )
+                """);
         catalog.ensureSymbolTable();
         if (!TransactionSynchronizationManager.isActualTransactionActive()) {
             tablesEnsured = true;
@@ -217,11 +293,401 @@ public class SimulationReportingService {
         for (OpenPositionRow pos : openPositions) {
             BigDecimal markPrice = catalog.fetchLiveMarkPrice(pos.instrumentId(), pos.entryPrice());
             BigDecimal feeRate = SimulationMarketCatalog.resolveTakerFeeRate(pos.ruleProfileId(), "MARKET");
-            if (settlePosition(pos, false, markPrice, feeRate, now) != null) {
+            String reason = positionIdFilter != null ? "MANUAL_CLOSE" : "CLOSE_ALL";
+            if (settlePosition(pos, false, markPrice, feeRate, now, reason) != null) {
                 closedCount++;
             }
         }
         return closedCount;
+    }
+
+    @Transactional(propagation = Propagation.MANDATORY)
+    public ManualCloseResult closePositionWithDetails(
+            UUID sessionId,
+            UUID positionId,
+            @Nullable Long expectedVersion,
+            @Nullable BigDecimal requestedCloseQty,
+            Instant now
+    ) {
+        ensureTables();
+        var stateRows = jdbc.query("""
+                SELECT state, version
+                FROM positions
+                WHERE id = ? AND session_id = ?
+                FOR UPDATE
+                """,
+                (rs, n) -> Map.<String, Object>of(
+                        "state", rs.getString("state"),
+                        "version", rs.getLong("version")
+                ),
+                positionId, sessionId);
+        if (stateRows.isEmpty()) {
+            throw new BusinessException(BusinessException.Code.NOT_FOUND);
+        }
+        String currentState = String.valueOf(stateRows.getFirst().get("state"));
+        long currentVersion = ((Number) stateRows.getFirst().get("version")).longValue();
+        if ((!"OPEN".equals(currentState) && !"LIQUIDATING".equals(currentState))
+                || (expectedVersion != null && expectedVersion.longValue() != currentVersion)) {
+            throw new BusinessException(BusinessException.Code.VERSION_CONFLICT);
+        }
+
+        List<OpenPositionRow> lockedList = fetchOpenPositions(null, sessionId, null, positionId, true);
+        if (lockedList.isEmpty()) {
+            throw new BusinessException(BusinessException.Code.VERSION_CONFLICT);
+        }
+        OpenPositionRow pos = lockedList.getFirst();
+        if (requestedCloseQty != null) {
+            if (requestedCloseQty.signum() <= 0 || requestedCloseQty.compareTo(pos.q()) > 0) {
+                throw new IllegalArgumentException("INVALID_CLOSE_QUANTITY");
+            }
+        }
+
+        BigDecimal effectiveCloseQty = (requestedCloseQty == null || requestedCloseQty.compareTo(pos.q()) == 0)
+                ? pos.q()
+                : requestedCloseQty;
+        BigDecimal markPrice = catalog.fetchLiveMarkPrice(pos.instrumentId(), pos.entryPrice());
+        BigDecimal feeRate = SimulationMarketCatalog.resolveTakerFeeRate(pos.ruleProfileId(), "MARKET");
+        BigDecimal margin = pos.margin() != null ? pos.margin() : BigDecimal.ZERO;
+
+        Finance.Closing closing = Finance.close(
+                PositionSide.valueOf(pos.side()),
+                pos.q(),
+                effectiveCloseQty,
+                pos.entryPrice(),
+                markPrice,
+                margin,
+                feeRate
+        );
+        if (closing.forceFullClose()) {
+            effectiveCloseQty = pos.q();
+            closing = Finance.close(
+                    PositionSide.valueOf(pos.side()),
+                    pos.q(),
+                    pos.q(),
+                    pos.entryPrice(),
+                    markPrice,
+                    margin,
+                    feeRate
+            );
+        }
+
+        boolean partial = effectiveCloseQty.compareTo(pos.q()) < 0;
+        String symbol = catalog.resolveSymbol(pos.instrumentId());
+        BigDecimal totalOpenFee = pos.openFee() != null ? Decimal.cash(pos.openFee()) : BigDecimal.ZERO;
+        BigDecimal priorPartialOpenFee = sumPartialDecimal(pos.positionId(), "open_fee");
+        BigDecimal priorPartialFunding = sumPartialDecimal(pos.positionId(), "funding");
+        BigDecimal remainingOpenFee = totalOpenFee.subtract(priorPartialOpenFee).max(BigDecimal.ZERO);
+        BigDecimal totalSettledFunding = pos.settledFunding() != null ? Decimal.cash(pos.settledFunding()) : BigDecimal.ZERO;
+        BigDecimal remainingFunding = totalSettledFunding.subtract(priorPartialFunding);
+
+        if (!partial) {
+            SettlementOutcome outcome = settlePosition(pos, false, markPrice, feeRate, now, "MANUAL_CLOSE");
+            if (outcome == null) {
+                throw new BusinessException(BusinessException.Code.VERSION_CONFLICT);
+            }
+            BigDecimal sliceGross = Decimal.cash(closing.realized());
+            BigDecimal sliceCloseFee = Decimal.cash(closing.fee());
+            BigDecimal sliceNet = sliceGross.add(remainingFunding).subtract(remainingOpenFee).subtract(sliceCloseFee);
+            return new ManualCloseResult(
+                    pos.positionId(),
+                    pos.sessionId(),
+                    pos.instrumentId(),
+                    symbol,
+                    pos.side(),
+                    false,
+                    pos.q(),
+                    BigDecimal.ZERO,
+                    markPrice,
+                    sliceGross,
+                    remainingOpenFee,
+                    sliceCloseFee,
+                    remainingFunding,
+                    Decimal.cash(sliceNet),
+                    Decimal.cash(closing.insurance()),
+                    now,
+                    "MANUAL_CLOSE"
+            );
+        }
+
+        // Kısmi kapanış: kalan miktar & teminatı güncelle, cüzdana nakdi aktar ve parçalı kapanış kaydını yaz
+        BigDecimal remainQ = pos.q().subtract(effectiveCloseQty);
+        BigDecimal remainMargin = margin.subtract(closing.released()).max(BigDecimal.ZERO);
+        BigDecimal sliceRatio = effectiveCloseQty.divide(pos.q(), Decimal.MC);
+        BigDecimal sliceOpenFee = Decimal.cash(remainingOpenFee.multiply(sliceRatio, Decimal.MC));
+        BigDecimal sliceFunding = Decimal.cash(remainingFunding.multiply(sliceRatio, Decimal.MC));
+        BigDecimal sliceGross = Decimal.cash(closing.realized());
+        BigDecimal sliceCloseFee = Decimal.cash(closing.fee());
+        BigDecimal sliceNet = Decimal.cash(sliceGross.add(sliceFunding).subtract(sliceOpenFee).subtract(sliceCloseFee));
+        BigDecimal payout = Decimal.cash(closing.returnedCash());
+
+        int upd = jdbc.update("""
+                UPDATE positions
+                SET q = ?, initial_margin_remaining = ?, version = version + 1
+                WHERE id = ? AND state IN ('OPEN', 'LIQUIDATING')
+                """, remainQ, remainMargin, pos.positionId());
+        if (upd == 0) {
+            throw new BusinessException(BusinessException.Code.VERSION_CONFLICT);
+        }
+
+        if (payout.signum() > 0) {
+            jdbc.update("""
+                    UPDATE wallet_accounts
+                    SET balance = balance + ?
+                    WHERE session_id = ? AND kind = 'AVAILABLE'
+                    """, payout, pos.sessionId());
+        }
+        jdbc.update("""
+                UPDATE simulation_sessions
+                SET engine_sequence = engine_sequence + 1
+                WHERE id = ?
+                """, pos.sessionId());
+
+        jdbc.update("""
+                INSERT INTO position_partial_closes(
+                    id, session_id, position_id, instrument_id, symbol, side,
+                    close_q, entry_price, close_price, open_fee, close_fee,
+                    gross_pnl, funding, net_pnl, exit_reason, closed_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PARTIAL_CLOSE', ?)
+                """,
+                UUID.randomUUID(),
+                pos.sessionId(),
+                pos.positionId(),
+                pos.instrumentId(),
+                symbol,
+                pos.side(),
+                effectiveCloseQty,
+                pos.entryPrice(),
+                markPrice,
+                sliceOpenFee,
+                sliceCloseFee,
+                sliceGross,
+                sliceFunding,
+                sliceNet,
+                Timestamp.from(now));
+
+        jdbc.update("""
+                INSERT INTO position_trade_outcomes(
+                    position_id, close_price, open_fee, close_fee, gross_pnl,
+                    funding, liquidation_fee, insurance, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?)
+                ON CONFLICT (position_id) DO UPDATE SET
+                    close_price = EXCLUDED.close_price,
+                    open_fee = GREATEST(position_trade_outcomes.open_fee, EXCLUDED.open_fee),
+                    close_fee = position_trade_outcomes.close_fee + ?,
+                    gross_pnl = position_trade_outcomes.gross_pnl + ?,
+                    funding = EXCLUDED.funding,
+                    updated_at = EXCLUDED.updated_at
+                """,
+                pos.positionId(),
+                markPrice,
+                totalOpenFee,
+                sliceCloseFee,
+                sliceGross,
+                totalSettledFunding,
+                Timestamp.from(now),
+                sliceCloseFee,
+                sliceGross);
+
+        return new ManualCloseResult(
+                pos.positionId(),
+                pos.sessionId(),
+                pos.instrumentId(),
+                symbol,
+                pos.side(),
+                true,
+                effectiveCloseQty,
+                remainQ,
+                markPrice,
+                sliceGross,
+                sliceOpenFee,
+                sliceCloseFee,
+                sliceFunding,
+                sliceNet,
+                BigDecimal.ZERO,
+                now,
+                "PARTIAL_CLOSE"
+        );
+    }
+
+    private BigDecimal sumPartialDecimal(UUID positionId, String column) {
+        String sql = "SELECT COALESCE(SUM(" + column + "), 0) FROM position_partial_closes WHERE position_id = ?";
+        BigDecimal sum = jdbc.queryForObject(sql, BigDecimal.class, positionId);
+        return sum != null ? Decimal.cash(sum) : BigDecimal.ZERO;
+    }
+
+    public List<ClosedTradeItem> listClosedTrades(UUID ownerId, UUID sessionId, int limit) {
+        ensureTables();
+        int safeLimit = Math.max(1, Math.min(200, limit));
+        List<ClosedTradeItem> out = new ArrayList<>();
+
+        // 1) Tam kapanmış veya likit olmuş pozisyonlar (kısmi kapanışları düşülmüş kalan kapanış dilimi)
+        jdbc.query("""
+                SELECT
+                    p.id,
+                    p.session_id,
+                    p.instrument_id,
+                    p.side,
+                    p.state,
+                    p.q,
+                    p.entry_price,
+                    p.horizon_seconds,
+                    p.expiry_policy,
+                    p.deadline_at,
+                    p.opened_at,
+                    p.closed_at,
+                    o.close_price,
+                    COALESCE(o.open_fee, 0) AS total_open_fee,
+                    COALESCE(o.close_fee, 0) AS total_close_fee,
+                    COALESCE(o.gross_pnl, 0) AS total_gross_pnl,
+                    COALESCE(o.funding, 0) AS total_funding,
+                    COALESCE(o.liquidation_fee, 0) AS liquidation_fee,
+                    COALESCE((SELECT SUM(pc.open_fee) FROM position_partial_closes pc WHERE pc.position_id = p.id), 0) AS part_open_fee,
+                    COALESCE((SELECT SUM(pc.close_fee) FROM position_partial_closes pc WHERE pc.position_id = p.id), 0) AS part_close_fee,
+                    COALESCE((SELECT SUM(pc.gross_pnl) FROM position_partial_closes pc WHERE pc.position_id = p.id), 0) AS part_gross_pnl,
+                    COALESCE((SELECT SUM(pc.funding) FROM position_partial_closes pc WHERE pc.position_id = p.id), 0) AS part_funding,
+                    er.exit_reason
+                FROM positions p
+                JOIN simulation_sessions s ON s.id = p.session_id
+                LEFT JOIN position_trade_outcomes o ON o.position_id = p.id
+                LEFT JOIN position_exit_reasons er ON er.position_id = p.id
+                WHERE p.session_id = ?
+                  AND s.owner_id = ?
+                  AND p.state IN ('CLOSED', 'LIQUIDATED')
+                ORDER BY COALESCE(p.closed_at, p.opened_at) DESC, p.id DESC
+                LIMIT ?
+                """,
+                rs -> {
+                    UUID posId = rs.getObject("id", UUID.class);
+                    UUID instId = rs.getObject("instrument_id", UUID.class);
+                    String status = rs.getString("state");
+                    Instant openedAt = rs.getTimestamp("opened_at").toInstant();
+                    Timestamp closedTs = rs.getTimestamp("closed_at");
+                    Instant closedAt = closedTs != null ? closedTs.toInstant() : openedAt;
+                    Timestamp dlTs = rs.getTimestamp("deadline_at");
+                    Instant deadlineAt = dlTs != null ? dlTs.toInstant() : null;
+                    BigDecimal gross = rs.getBigDecimal("total_gross_pnl").subtract(rs.getBigDecimal("part_gross_pnl"));
+                    BigDecimal openFee = rs.getBigDecimal("total_open_fee").subtract(rs.getBigDecimal("part_open_fee")).max(BigDecimal.ZERO);
+                    BigDecimal closeFee = rs.getBigDecimal("total_close_fee").subtract(rs.getBigDecimal("part_close_fee")).max(BigDecimal.ZERO);
+                    BigDecimal totalFees = openFee.add(closeFee);
+                    BigDecimal funding = rs.getBigDecimal("total_funding").subtract(rs.getBigDecimal("part_funding"));
+                    BigDecimal liqFee = rs.getBigDecimal("liquidation_fee");
+                    BigDecimal net = gross.subtract(totalFees).add(funding).subtract(liqFee);
+                    String exitReason = rs.getString("exit_reason");
+                    if (exitReason == null || exitReason.isBlank()) {
+                        exitReason = "LIQUIDATED".equals(status) ? "LIQUIDATED" : "MANUAL_CLOSE";
+                    }
+                    boolean earlyClosed = deadlineAt != null
+                            && closedAt.isBefore(deadlineAt)
+                            && ("MANUAL_CLOSE".equals(exitReason) || "CLOSE_ALL".equals(exitReason));
+
+                    out.add(new ClosedTradeItem(
+                            posId.toString(),
+                            posId,
+                            rs.getObject("session_id", UUID.class),
+                            instId,
+                            catalog.resolveSymbol(instId),
+                            rs.getString("side"),
+                            status,
+                            rs.getBigDecimal("q"),
+                            rs.getBigDecimal("entry_price"),
+                            rs.getBigDecimal("close_price"),
+                            (Integer) rs.getObject("horizon_seconds"),
+                            rs.getString("expiry_policy"),
+                            deadlineAt,
+                            openedAt,
+                            closedAt,
+                            exitReason,
+                            earlyClosed,
+                            Decimal.cash(gross),
+                            Decimal.cash(openFee),
+                            Decimal.cash(closeFee),
+                            Decimal.cash(totalFees),
+                            Decimal.cash(funding),
+                            Decimal.cash(liqFee),
+                            Decimal.cash(net)
+                    ));
+                },
+                sessionId, ownerId, safeLimit);
+
+        // 2) Kısmi kapanış kayıtları
+        jdbc.query("""
+                SELECT
+                    pc.id,
+                    pc.position_id,
+                    pc.session_id,
+                    pc.instrument_id,
+                    pc.symbol,
+                    pc.side,
+                    pc.close_q,
+                    pc.entry_price,
+                    pc.close_price,
+                    pc.open_fee,
+                    pc.close_fee,
+                    pc.gross_pnl,
+                    pc.funding,
+                    pc.net_pnl,
+                    pc.exit_reason,
+                    pc.closed_at,
+                    p.horizon_seconds,
+                    p.expiry_policy,
+                    p.deadline_at,
+                    p.opened_at
+                FROM position_partial_closes pc
+                JOIN positions p ON p.id = pc.position_id
+                JOIN simulation_sessions s ON s.id = pc.session_id
+                WHERE pc.session_id = ?
+                  AND s.owner_id = ?
+                ORDER BY pc.closed_at DESC, pc.id DESC
+                LIMIT ?
+                """,
+                rs -> {
+                    Timestamp dlTs = rs.getTimestamp("deadline_at");
+                    Instant deadlineAt = dlTs != null ? dlTs.toInstant() : null;
+                    Instant closedAt = rs.getTimestamp("closed_at").toInstant();
+                    Instant openedAt = rs.getTimestamp("opened_at").toInstant();
+                    BigDecimal openFee = rs.getBigDecimal("open_fee");
+                    BigDecimal closeFee = rs.getBigDecimal("close_fee");
+                    BigDecimal totalFees = openFee.add(closeFee);
+                    boolean earlyClosed = deadlineAt != null && closedAt.isBefore(deadlineAt);
+
+                    out.add(new ClosedTradeItem(
+                            "partial-" + rs.getObject("id", UUID.class),
+                            rs.getObject("position_id", UUID.class),
+                            rs.getObject("session_id", UUID.class),
+                            rs.getObject("instrument_id", UUID.class),
+                            rs.getString("symbol"),
+                            rs.getString("side"),
+                            "PARTIAL_CLOSED",
+                            rs.getBigDecimal("close_q"),
+                            rs.getBigDecimal("entry_price"),
+                            rs.getBigDecimal("close_price"),
+                            (Integer) rs.getObject("horizon_seconds"),
+                            rs.getString("expiry_policy"),
+                            deadlineAt,
+                            openedAt,
+                            closedAt,
+                            rs.getString("exit_reason"),
+                            earlyClosed,
+                            Decimal.cash(rs.getBigDecimal("gross_pnl")),
+                            Decimal.cash(openFee),
+                            Decimal.cash(closeFee),
+                            Decimal.cash(totalFees),
+                            Decimal.cash(rs.getBigDecimal("funding")),
+                            BigDecimal.ZERO,
+                            Decimal.cash(rs.getBigDecimal("net_pnl"))
+                    ));
+                },
+                sessionId, ownerId, safeLimit);
+
+        out.sort((a, b) -> {
+            Instant ca = a.closedAt() != null ? a.closedAt() : a.openedAt();
+            Instant cb = b.closedAt() != null ? b.closedAt() : b.openedAt();
+            int cmp = cb.compareTo(ca);
+            return cmp != 0 ? cmp : b.id().compareTo(a.id());
+        });
+        return out.size() > safeLimit ? new ArrayList<>(out.subList(0, safeLimit)) : out;
     }
 
     @Transactional
@@ -380,9 +846,16 @@ public class SimulationReportingService {
             BigDecimal feeRate = liquidated
                     ? DEFAULT_LIQUIDATION_FEE_RATE
                     : SimulationMarketCatalog.resolveTakerFeeRate(locked.ruleProfileId(), "MARKET");
+            String exitReason = liquidated
+                    ? "LIQUIDATED"
+                    : (lockedPlanned.action() == RiskDecision.Action.STOP_LOSS
+                            ? "STOP_LOSS"
+                            : (locked.deadlineAt() != null && !lockedPlanned.exitTime().isBefore(locked.deadlineAt()) && "CLOSE_AT_DEADLINE".equals(locked.expiryPolicy())
+                                    ? "DEADLINE_TAKE_PROFIT"
+                                    : "TAKE_PROFIT"));
 
             SettlementOutcome outcome = settlePosition(
-                    locked, liquidated, lockedPlanned.exitPrice(), feeRate, lockedPlanned.exitTime()
+                    locked, liquidated, lockedPlanned.exitPrice(), feeRate, lockedPlanned.exitTime(), exitReason
             );
             if (outcome == null) {
                 continue;
@@ -707,6 +1180,7 @@ public class SimulationReportingService {
                     p.opened_at,
                     p.deadline_at,
                     p.expiry_policy,
+                    p.version,
                     s.rule_profile_id,
                     COALESCE((
                         SELECT (ep.canonical_json->>'openFeeEstimate')::numeric
@@ -768,7 +1242,8 @@ public class SimulationReportingService {
                         rs.getBigDecimal("settled_funding"),
                         rs.getTimestamp("opened_at") != null ? rs.getTimestamp("opened_at").toInstant() : null,
                         rs.getTimestamp("deadline_at") != null ? rs.getTimestamp("deadline_at").toInstant() : null,
-                        rs.getString("expiry_policy")
+                        rs.getString("expiry_policy"),
+                        rs.getLong("version")
                 ),
                 params.toArray()
         );
@@ -813,6 +1288,17 @@ public class SimulationReportingService {
             BigDecimal exitPrice,
             BigDecimal feeRate,
             Instant now
+    ) {
+        return settlePosition(pos, liquidated, exitPrice, feeRate, now, liquidated ? "LIQUIDATED" : "CLOSED");
+    }
+
+    private SettlementOutcome settlePosition(
+            OpenPositionRow pos,
+            boolean liquidated,
+            BigDecimal exitPrice,
+            BigDecimal feeRate,
+            Instant now,
+            String exitReason
     ) {
         String nextState = liquidated ? "LIQUIDATED" : "CLOSED";
         int updated = jdbc.update("""
@@ -866,12 +1352,12 @@ public class SimulationReportingService {
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT (position_id) DO UPDATE SET
                     close_price = EXCLUDED.close_price,
-                    open_fee = EXCLUDED.open_fee,
-                    close_fee = EXCLUDED.close_fee,
-                    gross_pnl = EXCLUDED.gross_pnl,
+                    open_fee = GREATEST(position_trade_outcomes.open_fee, EXCLUDED.open_fee),
+                    close_fee = position_trade_outcomes.close_fee + ?,
+                    gross_pnl = position_trade_outcomes.gross_pnl + ?,
                     funding = EXCLUDED.funding,
-                    liquidation_fee = EXCLUDED.liquidation_fee,
-                    insurance = EXCLUDED.insurance,
+                    liquidation_fee = position_trade_outcomes.liquidation_fee + ?,
+                    insurance = position_trade_outcomes.insurance + ?,
                     updated_at = EXCLUDED.updated_at
                 """,
                 pos.positionId(),
@@ -882,8 +1368,27 @@ public class SimulationReportingService {
                 settledFunding,
                 liqFeeCol,
                 insurance,
+                Timestamp.from(now),
+                closeFeeCol,
+                grossPnl,
+                liqFeeCol,
+                insurance
+        );
+
+        jdbc.update("""
+                INSERT INTO position_exit_reasons(position_id, exit_reason, closed_q, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT (position_id) DO UPDATE SET
+                    exit_reason = EXCLUDED.exit_reason,
+                    closed_q = EXCLUDED.closed_q,
+                    updated_at = EXCLUDED.updated_at
+                """,
+                pos.positionId(),
+                exitReason != null && !exitReason.isBlank() ? exitReason : nextState,
+                pos.q(),
                 Timestamp.from(now)
         );
+
         BigDecimal netPnl = grossPnl.add(settledFunding).subtract(openFee).subtract(closingFee);
         return new SettlementOutcome(closingFee, insurance, Decimal.cash(netPnl));
     }

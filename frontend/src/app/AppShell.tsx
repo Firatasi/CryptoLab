@@ -1,8 +1,11 @@
-import type { MouseEvent } from 'react';
+import { useMemo, type MouseEvent } from 'react';
+import { useQuery } from '@tanstack/react-query';
 import { Link, NavLink, Outlet, useLocation, useNavigate, useParams } from 'react-router-dom';
 import { Moon, Sun } from 'lucide-react';
 import { useAuth } from '@/features/auth/AuthContext';
 import { useTheme } from '@/features/theme/ThemeContext';
+import { sessionsApi } from '@/features/sessions/api';
+import { queryKeys } from '@/shared/api/queryKeys';
 import { loadPersistedJobs } from '@/shared/storage/jobPersistence';
 import { SimulationDisclaimerBar } from '@/shared/ui/Feedback';
 
@@ -20,13 +23,23 @@ export function AppShell() {
   const navigate = useNavigate();
   const location = useLocation();
 
-  const persistedSessionId = loadPersistedJobs(user?.id).activeSessionId;
-  const activeSessionId = isUuid(sessionId)
-    ? sessionId
-    : isUuid(persistedSessionId)
-      ? persistedSessionId
-      : FALLBACK_SESSION_UUID;
   const isAuthenticated = status === 'AUTHENTICATED';
+  const persistedSessionId = loadPersistedJobs(user?.id).activeSessionId;
+
+  const sessionsListQuery = useQuery({
+    queryKey: queryKeys.sessions.all,
+    queryFn: ({ signal }) => sessionsApi.list(signal),
+    enabled: isAuthenticated && !isUuid(sessionId) && !isUuid(persistedSessionId),
+    staleTime: 15_000,
+  });
+
+  const activeSessionId = useMemo(() => {
+    if (isUuid(sessionId)) return sessionId;
+    if (isUuid(persistedSessionId)) return persistedSessionId;
+    const list = sessionsListQuery.data?.items ?? [];
+    const preferred = list.find((s) => s.status === 'RUNNING') ?? list[0];
+    return preferred?.id ?? FALLBACK_SESSION_UUID;
+  }, [persistedSessionId, sessionId, sessionsListQuery.data]);
   const isTrainerOrAdmin = hasRole('TRAINER', 'ADMIN');
   const isAdmin = hasRole('ADMIN');
   const canPublish = hasAuthority('MODEL_PUBLISH');
@@ -112,22 +125,29 @@ export function AppShell() {
           <div className="flex shrink-0 items-center">
             <Link
               to="/"
-              className="group relative flex items-center font-handwriting text-2xl font-bold tracking-normal text-white transition-transform duration-200 hover:scale-105"
+              className="group flex items-center gap-2.5 font-handwriting text-2xl font-bold tracking-normal text-white transition-transform duration-200 hover:scale-105"
             >
-              <span>CryptoLab</span>
-              <svg
-                aria-hidden="true"
-                viewBox="0 0 120 12"
-                className="pointer-events-none absolute -bottom-1 left-0 h-2.5 w-full stroke-white/80 transition-all duration-300 group-hover:stroke-white"
-                fill="none"
-              >
-                <path
-                  d="M2,8 Q38,2 76,7 T118,5"
-                  strokeWidth="1.8"
-                  strokeLinecap="round"
-                  className=" [stroke-dasharray:130] [stroke-dashoffset:0] group-hover:animate-[signature-flourish_0.6s_ease-out_forwards]"
-                />
-              </svg>
+              <img
+                src="/favicon-cl.svg?v=3"
+                alt="CryptoLab cL logosu"
+                className="h-8 w-8 shrink-0"
+              />
+              <span className="relative inline-flex items-center">
+                <span>CryptoLab</span>
+                <svg
+                  aria-hidden="true"
+                  viewBox="0 0 120 12"
+                  className="pointer-events-none absolute -bottom-1 left-0 h-2.5 w-full stroke-white/80 transition-all duration-300 group-hover:stroke-white"
+                  fill="none"
+                >
+                  <path
+                    d="M2,8 Q38,2 76,7 T118,5"
+                    strokeWidth="1.8"
+                    strokeLinecap="round"
+                    className=" [stroke-dasharray:130] [stroke-dashoffset:0] group-hover:animate-[signature-flourish_0.6s_ease-out_forwards]"
+                  />
+                </svg>
+              </span>
             </Link>
           </div>
 

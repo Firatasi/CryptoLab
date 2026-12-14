@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { QueryClientProvider } from '@tanstack/react-query';
 import { createMemoryRouter, MemoryRouter, RouterProvider } from 'react-router-dom';
@@ -22,6 +22,7 @@ import {
   volumeBarColor,
 } from '@/features/market/chartTheme';
 import { VolumeCandlesPaneView } from '@/features/market/volumeCandlesSeries';
+import { mergeHistoricalAndLiveCandles } from '@/features/market/useHistoricalCandleBackfill';
 import {
   clipInfiniteLine,
   computeFibExtensionLevels,
@@ -331,6 +332,14 @@ describe('CryptoLab grafik yenilikleri: logosuz tema, yeşil/kırmızı, hacimli
     expect(within(styleBar).getByText('Trend Bazlı Fib Uzantısı')).toBeInTheDocument();
     await user.click(within(styleBar).getByRole('button', { name: 'Renk #16a34a' }));
     expect(onChangeStyle).toHaveBeenCalledWith({ color: '#16a34a' });
+
+    const customInput = within(styleBar).getByTestId('drawing-custom-color-input');
+    fireEvent.change(customInput, { target: { value: '#ff5500' } });
+    expect(onChangeStyle).toHaveBeenCalledWith({ color: '#ff5500' });
+
+    await user.click(within(styleBar).getByTestId('drawing-random-color-btn'));
+    const lastColorCall = onChangeStyle.mock.calls.at(-1)?.[0] as { color?: string };
+    expect(lastColorCall?.color).toMatch(/^#[0-9a-f]{6}$/i);
   });
 
   afterEach(() => {
@@ -381,15 +390,34 @@ describe('CryptoLab grafik yenilikleri: logosuz tema, yeşil/kırmızı, hacimli
     expect(localStorage.getItem('cryptolab.theme')).toBe('light');
   });
 
-  it('Ana Sayfa ve Emir Terminali grafiklerinde 1Y (1 Yıl) periyodunu destekler ve 365 günlük aralık ister', async () => {
+  it('Ana Sayfa ve Emir Terminali grafiklerinde 1dk..1Y arası derin geçmiş ön yüklemesini, 1A ve 1Y aralıklarını destekler', async () => {
     const user = userEvent.setup();
     const fixedNow = Date.UTC(2026, 11, 13, 4, 30, 0);
+
+    const req1m = resolveCandleRequestParams('1m', 150, fixedNow);
+    expect(req1m.interval).toBe('1m');
+    expect(req1m.limit).toBe(640);
+    expect(req1m.initialVisibleBars).toBe(120);
+    expect(fixedNow - req1m.startTime).toBeGreaterThanOrEqual(600 * 60_000);
+
+    const req15m = resolveCandleRequestParams('15m', 120, fixedNow);
+    expect(req15m.interval).toBe('15m');
+    expect(req15m.limit).toBe(750);
+    expect(req15m.initialVisibleBars).toBe(140);
+
+    const req1mo = resolveCandleRequestParams('1mo', 150, fixedNow);
+    expect(req1mo.interval).toBe('4h');
+    expect(req1mo.limit).toBe(930);
+    expect(req1mo.initialVisibleBars).toBe(180);
+    expect(req1mo.cacheTag).toBe('1mo');
+    expect(fixedNow - req1mo.startTime).toBeGreaterThanOrEqual(150 * 86_400_000);
+
     const req1y = resolveCandleRequestParams('1y', 150, fixedNow);
     expect(req1y.interval).toBe('1d');
-    expect(req1y.limit).toBe(370);
+    expect(req1y.limit).toBe(1000);
+    expect(req1y.initialVisibleBars).toBe(365);
     expect(req1y.cacheTag).toBe('1y');
-    expect(req1y.startTime).toBeDefined();
-    expect(fixedNow - (req1y.startTime ?? 0)).toBeGreaterThanOrEqual(365 * 86_400_000);
+    expect(fixedNow - req1y.startTime).toBeGreaterThanOrEqual(990 * 86_400_000);
 
     const seenRequests: { interval: string | null; limit: string | null; startTime: string | null }[] = [];
     server.use(
@@ -438,7 +466,7 @@ describe('CryptoLab grafik yenilikleri: logosuz tema, yeşil/kırmızı, hacimli
       }),
     );
 
-    // 1. Ana Sayfa BinanceMarketTerminal 1Y testi
+    // 1. Ana Sayfa BinanceMarketTerminal 1A ve 1Y testi
     const qcLanding = createTestQueryClient();
     const { unmount } = render(
       <QueryClientProvider client={qcLanding}>
@@ -450,14 +478,18 @@ describe('CryptoLab grafik yenilikleri: logosuz tema, yeşil/kırmızı, hacimli
       </QueryClientProvider>,
     );
 
-    const landing1y = await screen.findByRole('button', { name: '1Y' });
-    await user.click(landing1y);
+    await user.click(await screen.findByRole('button', { name: '1A' }));
     await waitFor(() => {
-      expect(seenRequests.some((r) => r.interval === '1d' && r.limit === '370' && Boolean(r.startTime))).toBe(true);
+      expect(seenRequests.some((r) => r.interval === '4h' && r.limit === '930' && Boolean(r.startTime))).toBe(true);
+    });
+
+    await user.click(await screen.findByRole('button', { name: '1Y' }));
+    await waitFor(() => {
+      expect(seenRequests.some((r) => r.interval === '1d' && r.limit === '1000' && Boolean(r.startTime))).toBe(true);
     });
     unmount();
 
-    // 2. Emir Terminali TradeWorkspacePage 1Y testi
+    // 2. Emir Terminali TradeWorkspacePage 1A ve 1Y testi
     seenRequests.length = 0;
     setAccessToken(TEST_TOKENS.user);
     const qcTrade = createTestQueryClient();
@@ -474,11 +506,132 @@ describe('CryptoLab grafik yenilikleri: logosuz tema, yeşil/kırmızı, hacimli
       </ThemeProvider>,
     );
 
-    const trade1y = await screen.findByRole('button', { name: '1Y' });
-    await user.click(trade1y);
+    await user.click(await screen.findByRole('button', { name: '1A' }));
+    await waitFor(() => {
+      expect(tradeRouter.state.location.search).toContain('interval=1mo');
+      expect(seenRequests.some((r) => r.interval === '4h' && r.limit === '930' && Boolean(r.startTime))).toBe(true);
+    });
+
+    await user.click(await screen.findByRole('button', { name: '1Y' }));
     await waitFor(() => {
       expect(tradeRouter.state.location.search).toContain('interval=1y');
-      expect(seenRequests.some((r) => r.interval === '1d' && r.limit === '370' && Boolean(r.startTime))).toBe(true);
+      expect(seenRequests.some((r) => r.interval === '1d' && r.limit === '1000' && Boolean(r.startTime))).toBe(true);
+    });
+  });
+
+  it('geçmiş ve canlı mum birleştirme yardımcısı eski mumları öne ekler, çakışmada canlı mumu korur', () => {
+    const live = makeSeries();
+    const older = [
+      {
+        openTime: '2026-12-12T23:45:00Z',
+        closeTime: '2026-12-12T23:59:59Z',
+        open: '89700',
+        high: '90100',
+        low: '89600',
+        close: '90000',
+        volume: '900',
+        isComplete: true,
+      },
+      {
+        // live içindeki ilk mumla ('2026-12-13T00:00:00Z') çakışan zaman damgası; live değeri korunmalı
+        openTime: '2026-12-13T00:00:00Z',
+        closeTime: '2026-12-13T00:14:59Z',
+        open: '1',
+        high: '1',
+        low: '1',
+        close: '1',
+        volume: '1',
+        isComplete: true,
+      },
+    ];
+
+    const merged = mergeHistoricalAndLiveCandles(older, live);
+    expect(merged?.bars).toHaveLength(3);
+    expect(merged?.bars[0].openTime).toBe('2026-12-12T23:45:00Z');
+    expect(merged?.bars[1].close).toBe('90400.00');
+    expect(merged?.bars[2].openTime).toBe('2026-12-13T00:15:00Z');
+  });
+
+  it('kompakt Tümü açılır menüsünden tüm Binance Futures periyotlarını (30dk, 1H, 1Ay) seçer', async () => {
+    const user = userEvent.setup();
+    const seenIntervals: string[] = [];
+
+    server.use(
+      http.get('/api/v1/market/instruments', () =>
+        HttpResponse.json({
+          asOf: '2026-12-13T00:00:00Z',
+          source: 'BINANCE_USD_M',
+          items: [
+            {
+              instrumentId: 'BTCUSDT',
+              symbol: 'BTCUSDT',
+              baseAsset: 'BTC',
+              quoteAsset: 'USDT',
+              exchangeId: 'BINANCE_USD_M',
+              contractType: 'PERPETUAL',
+              lastPrice: '90400.00',
+              markPrice: '90405.00',
+              indexPrice: '90398.00',
+              priceChange: '400.00',
+              priceChangePercent: '0.44',
+              highPrice: '90800.00',
+              lowPrice: '89700.00',
+              volume: '5200',
+              quoteVolume: '470000000',
+              fundingRate: '0.0001',
+              tickSize: '0.1',
+              stepSize: '0.001',
+              minNotional: '5',
+              maxLeverage: '50',
+              capabilities: { dataSupported: true, analysisReady: true, paperTradable: true, reasonCodes: [] },
+            },
+          ],
+        }),
+      ),
+      http.get('/api/v1/market/candles', ({ request }) => {
+        const url = new URL(request.url);
+        const iv = url.searchParams.get('interval') ?? '15m';
+        seenIntervals.push(iv);
+        return HttpResponse.json({
+          ...makeSeries(),
+          interval: iv as CandleSeriesResponse['interval'],
+        });
+      }),
+    );
+
+    const qc = createTestQueryClient();
+    render(
+      <QueryClientProvider client={qc}>
+        <AuthProvider>
+          <MemoryRouter>
+            <BinanceMarketTerminal />
+          </MemoryRouter>
+        </AuthProvider>
+      </QueryClientProvider>,
+    );
+
+    const moreBtn = await screen.findByTestId('timeframe-more-btn');
+    await user.click(moreBtn);
+    expect(await screen.findByTestId('timeframe-more-menu')).toBeInTheDocument();
+
+    await user.click(screen.getByTestId('timeframe-opt-30m'));
+    await waitFor(() => {
+      expect(seenIntervals).toContain('30m');
+      expect(screen.getByTestId('timeframe-more-btn')).toHaveTextContent('30dk');
+    });
+
+    await user.click(screen.getByTestId('timeframe-more-btn'));
+    await user.click(screen.getByTestId('timeframe-opt-1w'));
+    await waitFor(() => {
+      expect(seenIntervals).toContain('1w');
+      expect(screen.getByTestId('timeframe-more-btn')).toHaveTextContent('1H');
+    });
+
+    await user.click(screen.getByTestId('timeframe-more-btn'));
+    await user.click(screen.getByTestId('timeframe-opt-1M'));
+    await waitFor(() => {
+      expect(seenIntervals).toContain('1M');
+      expect(screen.getByTestId('timeframe-more-btn')).toHaveTextContent('1Ay');
     });
   });
 });

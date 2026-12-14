@@ -1,6 +1,7 @@
 import type {
   AcceptedOrderResponse,
   AiPreviewRequest,
+  ClosedTradesResponse,
   ClosePositionRequest,
   CommandStatusView,
   ExecutionPlan,
@@ -94,6 +95,27 @@ export const tradingApi = {
     return apiRequest<{ items: OpenOrderView[] }>(`/sim/orders?${qs.toString()}`, {
       method: 'GET',
       signal,
+    });
+  },
+
+  listClosedTrades(
+    params: {
+      sessionId: string;
+      symbol?: string;
+      side?: string;
+      limit?: number;
+      signal?: AbortSignal;
+    },
+  ): Promise<ClosedTradesResponse> {
+    const qs = new URLSearchParams({
+      sessionId: params.sessionId,
+      limit: String(params.limit ?? 100),
+    });
+    if (params.symbol?.trim()) qs.set('symbol', params.symbol.trim());
+    if (params.side && params.side !== 'ALL') qs.set('side', params.side);
+    return apiRequest<ClosedTradesResponse>(`/sim/closed-trades?${qs.toString()}`, {
+      method: 'GET',
+      signal: params.signal,
     });
   },
 

@@ -34,7 +34,7 @@ public class SimulationProjectionSyncService {
             ObjectMapper json,
             @Value("${reporting.simulation-service-id:simulation-service}") String simulationServiceId,
             @Value("${reporting.sync-connect-timeout-ms:1500}") int connectMs,
-            @Value("${reporting.sync-request-timeout-ms:3000}") int requestMs
+            @Value("${reporting.sync-request-timeout-ms:4500}") int requestMs
     ) {
         this.loadBalancerProvider = loadBalancerProvider;
         this.writer = writer;
@@ -47,17 +47,17 @@ public class SimulationProjectionSyncService {
                 .build();
     }
 
-    public void syncIfAvailable(String bearerToken, UUID subject, UUID sessionId) {
+    public boolean syncIfAvailable(String bearerToken, UUID subject, UUID sessionId) {
         if (bearerToken == null || bearerToken.isBlank() || subject == null) {
-            return;
+            return false;
         }
         LoadBalancerClient lb = loadBalancerProvider.getIfAvailable();
         if (lb == null) {
-            return;
+            return false;
         }
         var instance = lb.choose(simulationServiceId);
         if (instance == null) {
-            return;
+            return false;
         }
 
         var uriBuilder = UriComponentsBuilder.fromUriString("http://" + simulationServiceId)
@@ -78,11 +78,13 @@ public class SimulationProjectionSyncService {
             if (response.statusCode() == 200) {
                 SnapshotPayload payload = json.readValue(response.body(), SnapshotPayload.class);
                 writer.persistSnapshot(subject, payload);
+                return true;
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         } catch (Exception e) {
             log.warn("Simulation reporting sync failed for owner={} session={}: {}", subject, sessionId, e.getMessage());
         }
+        return false;
     }
 }

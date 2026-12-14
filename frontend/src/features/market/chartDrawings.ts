@@ -75,6 +75,28 @@ export const DRAWING_COLORS = [
   '#0f172a',
 ] as const;
 
+export function generateRandomDrawingColor(excludeHex?: string): string {
+  const excluded = (excludeHex ?? '').toLowerCase();
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const h = Math.floor(Math.random() * 360);
+    const s = 68 + Math.floor(Math.random() * 24);
+    const l = 46 + Math.floor(Math.random() * 14);
+    const a = (s / 100) * Math.min(l / 100, 1 - l / 100);
+    const channel = (n: number) => {
+      const k = (n + h / 30) % 12;
+      const val = l / 100 - a * Math.max(Math.min(k - 3, 9 - k, 1), -1);
+      return Math.round(255 * val)
+        .toString(16)
+        .padStart(2, '0');
+    };
+    const hex = `#${channel(0)}${channel(8)}${channel(4)}`;
+    if (hex.toLowerCase() !== excluded) {
+      return hex;
+    }
+  }
+  return '#0ea5e9';
+}
+
 export const DEFAULT_DRAWING_STYLE: DrawingStyle = {
   color: '#2563eb',
   lineWidth: 1.75,
