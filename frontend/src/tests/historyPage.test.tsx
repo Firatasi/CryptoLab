@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { QueryClientProvider } from '@tanstack/react-query';
 import { createMemoryRouter, RouterProvider } from 'react-router-dom';
 import { http, HttpResponse } from 'msw';
@@ -120,5 +121,99 @@ describe('HistoryPage başlık temizliği ve boş işlem geçmişi rendering', (
     expect(within(normalRow).getByText('CLOSED')).toBeInTheDocument();
     expect(within(normalRow).queryByText('Likit Oldu')).not.toBeInTheDocument();
     expect(within(normalRow).getByText('—')).toBeInTheDocument();
+  });
+
+  it('1 günlük vadeden önce erken kapatılan işlemi Erken Kapanış + giriş/çıkış fiyatı + KPI şeridiyle gösterir ve varsayılan olarak OPEN satırını gizler', async () => {
+    const sid = '874e6e63-da1e-4a62-bb35-511f4748f176';
+    const user = userEvent.setup();
+    setAccessToken(TEST_TOKENS.user);
+
+    server.use(
+      http.get('/api/v1/sim/closed-trades', () =>
+        HttpResponse.json({
+          sessionId: sid,
+          currency: 'USDT',
+          items: [
+            {
+              id: 'pos-early-1:CLOSED',
+              positionId: 'pos-early-1',
+              sessionId: sid,
+              instrumentId: '11111111-1111-4111-8111-111111111111',
+              symbol: 'BTCUSDT',
+              side: 'LONG',
+              status: 'CLOSED',
+              quantity: '0.1',
+              entryPrice: '68000.00',
+              closePrice: '69200.00',
+              realizedPnl: '120.00',
+              totalFees: '8.00',
+              signedFunding: '0.00',
+              liquidationFees: '0.00',
+              netRealizedPnl: '112.00',
+              horizonSeconds: 86400,
+              deadlineAt: '2026-11-14T10:00:00Z',
+              exitReason: 'MANUAL_CLOSE',
+              earlyClosed: true,
+              openedAt: '2026-11-13T10:00:00Z',
+              closedAt: '2026-11-13T12:15:00Z',
+            },
+          ],
+          summary: {
+            closedCount: 1,
+            winCount: 1,
+            lossCount: 0,
+            realizedPnl: '120.00',
+            totalFees: '8.00',
+            signedFunding: '0.00',
+            liquidationFees: '0.00',
+            netRealizedPnl: '112.00',
+          },
+          asOf: '2026-11-13T12:15:05Z',
+        }),
+      ),
+      http.get('/api/v1/account/me/trades', () =>
+        HttpResponse.json({
+          sessionId: sid,
+          mode: 'LIVE_PAPER',
+          currency: 'USDT',
+          items: [
+            {
+              positionId: 'pos-open-1',
+              sessionId: sid,
+              instrumentId: '33333333-3333-4333-8333-333333333333',
+              symbol: 'SOLUSDT',
+              side: 'SHORT',
+              status: 'OPEN',
+              openedAt: '2026-11-13T12:20:00Z',
+              closedAt: null,
+              realizedPnl: '0.00',
+              totalFees: '1.20',
+              signedFunding: '0.00',
+              liquidationFees: '0.00',
+              netRealizedPnl: '-1.20',
+              insuranceAdjustment: '0.00',
+            },
+          ],
+          nextCursor: null,
+          coverage: 'READY',
+          projectionAsOf: '2026-11-13T12:21:00Z',
+        }),
+      ),
+    );
+
+    renderHistory(sid);
+
+    const btcRow = (await screen.findByText('BTCUSDT')).closest('tr')!;
+    expect(within(btcRow).getByText(/Erken Kapanış/i)).toBeInTheDocument();
+    expect(within(btcRow).getByText(/Vade: 1G/i)).toBeInTheDocument();
+    expect(within(btcRow).getByText(/68\.000,00.*→.*69\.200,00/)).toBeInTheDocument();
+    expect(screen.getByText('Kapanan İşlem')).toBeInTheDocument();
+    expect(screen.getByText('Net Gerçekleşen PnL')).toBeInTheDocument();
+
+    // OPEN durumundaki SOLUSDT varsayılan CLOSED_ONLY filtresinde gizlenmeli
+    expect(screen.queryByText('SOLUSDT')).not.toBeInTheDocument();
+
+    await user.selectOptions(screen.getByLabelText('Kayıt Türü'), 'ALL');
+    expect(await screen.findByText('SOLUSDT')).toBeInTheDocument();
   });
 });

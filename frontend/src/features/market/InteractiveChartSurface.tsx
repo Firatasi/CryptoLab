@@ -42,6 +42,10 @@ export interface InteractiveChartSurfaceProps {
   ma25Data?: readonly { time: Time; value: number }[];
   timezone: TimezonePreference;
   height: number;
+  initialVisibleBars?: number;
+  hasMoreHistory?: boolean;
+  loadingHistory?: boolean;
+  onLoadMoreHistory?: () => void;
   containerTestId?: string;
   fallbackContent?: ReactNode;
   onCrosshairTimeChange?: (unixSeconds: number | null) => void;
@@ -60,6 +64,10 @@ export function InteractiveChartSurface({
   ma25Data = [],
   timezone,
   height,
+  initialVisibleBars,
+  hasMoreHistory = false,
+  loadingHistory = false,
+  onLoadMoreHistory,
   containerTestId,
   fallbackContent,
   onCrosshairTimeChange,
@@ -93,6 +101,14 @@ export function InteractiveChartSurface({
   const { isDark } = useTheme();
   const isDarkRef = useRef(isDark);
   isDarkRef.current = isDark;
+  const initialVisibleBarsRef = useRef(initialVisibleBars);
+  initialVisibleBarsRef.current = initialVisibleBars;
+  const hasMoreHistoryRef = useRef(hasMoreHistory);
+  hasMoreHistoryRef.current = hasMoreHistory;
+  const loadingHistoryRef = useRef(loadingHistory);
+  loadingHistoryRef.current = loadingHistory;
+  const onLoadMoreHistoryRef = useRef(onLoadMoreHistory);
+  onLoadMoreHistoryRef.current = onLoadMoreHistory;
   const drawingCtrl = useChartDrawingsController(symbol);
   const intervalSeconds = useMemo(() => intervalToSeconds(interval), [interval]);
   const hasBars = bars.length > 0;
@@ -202,43 +218,73 @@ export function InteractiveChartSurface({
         crosshairCbRef.current?.(param.time ? Number(param.time) : null);
       });
 
+      let backfillTimer: ReturnType<typeof setTimeout> | null = null;
+      chart.timeScale().subscribeVisibleLogicalRangeChange((range) => {
+        if (
+          !range ||
+          range.from > 25 ||
+          !lastFitKeyRef.current ||
+          !hasMoreHistoryRef.current ||
+          loadingHistoryRef.current ||
+          (lastRenderedMetaRef.current?.length ?? 0) < 60
+        ) {
+          return;
+        }
+        if (backfillTimer) {
+          clearTimeout(backfillTimer);
+        }
+        backfillTimer = setTimeout(() => {
+          if (hasMoreHistoryRef.current && !loadingHistoryRef.current) {
+            onLoadMoreHistoryRef.current?.();
+          }
+        }, 160);
+      });
+
       lastFitKeyRef.current = null;
       setChartState(chart);
       setPriceSeriesState(primarySeries);
       setCanvasSupported(true);
+
+      const resizeObserver =
+        typeof ResizeObserver !== 'undefined'
+          ? new ResizeObserver((entries) => {
+              const entry = entries[0];
+              if (entry && chart) {
+                chart.applyOptions({
+                  width: Math.max(220, Math.floor(entry.contentRect.width)),
+                });
+              }
+            })
+          : null;
+
+      if (resizeObserver && chart) {
+        resizeObserver.observe(el);
+      }
+
+      return () => {
+        if (backfillTimer) {
+          clearTimeout(backfillTimer);
+        }
+        resizeObserver?.disconnect();
+        setChartState(null);
+        setPriceSeriesState(null);
+        candleSeriesRef.current = null;
+        volumeCandleSeriesRef.current = null;
+        areaSeriesRef.current = null;
+        ma7SeriesRef.current = null;
+        ma25SeriesRef.current = null;
+        volumeSeriesRef.current = null;
+        chartRef.current = null;
+        lastRenderedMetaRef.current = null;
+        chart?.remove();
+      };
     } catch {
       setCanvasSupported(false);
     }
 
-    const resizeObserver =
-      typeof ResizeObserver !== 'undefined'
-        ? new ResizeObserver((entries) => {
-            const entry = entries[0];
-            if (entry && chart) {
-              chart.applyOptions({
-                width: Math.max(220, Math.floor(entry.contentRect.width)),
-              });
-            }
-          })
-        : null;
-
-    if (resizeObserver && chart) {
-      resizeObserver.observe(el);
-    }
-
     return () => {
-      resizeObserver?.disconnect();
       setChartState(null);
       setPriceSeriesState(null);
-      candleSeriesRef.current = null;
-      volumeCandleSeriesRef.current = null;
-      areaSeriesRef.current = null;
-      ma7SeriesRef.current = null;
-      ma25SeriesRef.current = null;
-      volumeSeriesRef.current = null;
-      chartRef.current = null;
-      lastRenderedMetaRef.current = null;
-      chart?.remove();
     };
   }, [hasBars, height, chartStyle, showMa7, showMa25, showVolume, timezone]);
 
@@ -285,9 +331,21 @@ export function InteractiveChartSurface({
     const lastTime = lastBar.time;
     const prevLastTime = bars.length >= 2 ? bars[bars.length - 2].time : null;
     const avgVolume = computeAverageVolume(bars);
+    const prevMeta = lastRenderedMetaRef.current;
+    const isPrependLeft =
+      prevMeta !== null &&
+      prevMeta.seriesKey === fitKey &&
+      prevMeta.seriesInstance === activeSeries &&
+      firstTime < prevMeta.firstTime;
+    const prevRange = isPrependLeft
+      ? chartRef.current?.timeScale().getVisibleLogicalRange() ?? null
+      : null;
+    const addedLeftCount = isPrependLeft
+      ? bars.filter((b) => b.time < prevMeta.firstTime).length
+      : 0;
 
     const { mode, nextMeta } = classifyChartSeriesUpdate(
-      lastRenderedMetaRef.current,
+      prevMeta,
       fitKey,
       activeSeries,
       firstTime,
@@ -400,9 +458,22 @@ export function InteractiveChartSurface({
 
     lastRenderedMetaRef.current = nextMeta;
 
-    if (lastFitKeyRef.current !== fitKey) {
+    if (isPrependLeft && prevRange && addedLeftCount > 0) {
+      chartRef.current?.timeScale().setVisibleLogicalRange({
+        from: prevRange.from + addedLeftCount,
+        to: prevRange.to + addedLeftCount,
+      });
+    } else if (lastFitKeyRef.current !== fitKey) {
       lastFitKeyRef.current = fitKey;
-      chartRef.current?.timeScale().fitContent();
+      const targetVisible = initialVisibleBarsRef.current;
+      if (targetVisible && targetVisible > 0 && bars.length > targetVisible) {
+        chartRef.current?.timeScale().setVisibleLogicalRange({
+          from: bars.length - targetVisible,
+          to: bars.length + 1,
+        });
+      } else {
+        chartRef.current?.timeScale().fitContent();
+      }
     }
   }, [bars, chartStyle, interval, ma7Data, ma25Data, showMa7, showMa25, showVolume, symbol, timezone]);
 
@@ -471,6 +542,15 @@ export function InteractiveChartSurface({
             style={{ height: `${height}px` }}
             className="w-full overflow-hidden bg-white"
           />
+
+          {loadingHistory && (
+            <div
+              aria-live="polite"
+              className="pointer-events-none absolute left-2 top-2 z-20 rounded-none border border-[#e5e5e5] bg-white/90 px-2 py-0.5 font-mono text-[10px] text-[#525252] shadow-sm dark:border-[#323744] dark:bg-[#14161b]/95 dark:text-[#b8bec9]"
+            >
+              Eski mumlar yükleniyor...
+            </div>
+          )}
 
           <ChartDrawingOverlay
             chart={chartState}

@@ -4,6 +4,7 @@ import { formatChartCrosshairTime, formatChartTickMark } from '@/features/market
 import {
   classifyChartSeriesUpdate,
   mergeLiveSnapshotIntoCandles,
+  parseBinanceCombinedStreamFrame,
   reconcileIncomingCandles,
 } from '@/features/market/liveMarketStream';
 import type { CandleSeriesResponse, MarketSnapshot } from '@/shared/contracts/types';
@@ -212,5 +213,71 @@ describe('liveMarketStream & chart timezone formatting', () => {
     const reconciled = reconcileIncomingCandles(tickUpdated, olderRestResponse);
     expect(reconciled.bars[1].high).toBe('90240.00');
     expect(reconciled.bars[1].close).toBe('90240.00');
+  });
+
+  it('parses Binance @aggTrade, @bookTicker, and @markPrice@1s frames independently without cross-overwriting', () => {
+    const agg = parseBinanceCombinedStreamFrame(
+      JSON.stringify({
+        stream: 'btcusdt@aggTrade',
+        data: { e: 'aggTrade', s: 'BTCUSDT', p: '47088.50', E: 1797262700000 },
+      }),
+      'BTCUSDT',
+      'BTCUSDT',
+      '2026-12-14T15:38:20.000Z'
+    );
+    expect(agg?.hasTradePrice).toBe(true);
+    expect(agg?.quotePatch).toMatchObject({
+      lastPrice: '47088.50',
+      quality: 'FRESH',
+    });
+    expect(agg?.quotePatch.markPrice).toBeUndefined();
+    expect(agg?.quotePatch.bid).toBeUndefined();
+
+    const trade = parseBinanceCombinedStreamFrame(
+      JSON.stringify({
+        stream: 'btcusdt@trade',
+        data: { e: 'trade', s: 'BTCUSDT', p: '47106.50', E: 1797264738493 },
+      }),
+      'BTCUSDT',
+      'BTCUSDT',
+      '2026-12-14T16:12:18.000Z'
+    );
+    expect(trade?.hasTradePrice).toBe(true);
+    expect(trade?.quotePatch.lastPrice).toBe('47106.50');
+
+    const book = parseBinanceCombinedStreamFrame(
+      JSON.stringify({
+        stream: 'btcusdt@bookTicker',
+        data: { s: 'BTCUSDT', b: '47085.00', a: '47085.10', E: 1797262700100 },
+      }),
+      'BTCUSDT',
+      'BTCUSDT',
+      '2026-12-14T15:38:20.100Z'
+    );
+    expect(book?.hasTradePrice).toBe(false);
+    expect(book?.quotePatch).toMatchObject({
+      bid: '47085.00',
+      ask: '47085.10',
+    });
+    expect(book?.quotePatch.lastPrice).toBeUndefined();
+    expect(book?.quotePatch.markPrice).toBeUndefined();
+
+    const mark = parseBinanceCombinedStreamFrame(
+      JSON.stringify({
+        stream: 'btcusdt@markPrice@1s',
+        data: { e: 'markPriceUpdate', s: 'BTCUSDT', p: '47091.20', i: '47110.00', r: '0.00002500', E: 1797262701000 },
+      }),
+      'BTCUSDT',
+      'BTCUSDT',
+      '2026-12-14T15:38:21.000Z'
+    );
+    expect(mark?.hasTradePrice).toBe(false);
+    expect(mark?.quotePatch).toMatchObject({
+      markPrice: '47091.20',
+      indexPrice: '47110.00',
+      fundingRate: '0.00002500',
+    });
+    expect(mark?.quotePatch.lastPrice).toBeUndefined();
+    expect(mark?.quotePatch.bid).toBeUndefined();
   });
 });

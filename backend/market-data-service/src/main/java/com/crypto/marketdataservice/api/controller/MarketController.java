@@ -45,7 +45,11 @@ import java.util.concurrent.atomic.AtomicLong;
 @RequestMapping("/api/v1/market")
 public class MarketController {
 
-    private static final Set<String> ALLOWED_INTERVALS = Set.of("1m", "5m", "15m", "1h", "4h", "1d");
+    private static final Set<String> ALLOWED_INTERVALS = Set.of(
+            "1m", "3m", "5m", "15m", "30m",
+            "1h", "2h", "4h", "6h", "8h", "12h",
+            "1d", "3d", "1w", "1M"
+    );
     private static final Pattern SYMBOL_WHITELIST_PATTERN = Pattern.compile("^[A-Z0-9]{2,20}$");
     private static final Pattern CANONICAL_UUID_PATTERN = Pattern.compile(
             "^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"
@@ -224,9 +228,11 @@ public class MarketController {
     ) {
         String symbol = sanitizeSymbol(instrumentId);
         streamHub.touchSymbol(symbol);
-        Map<String, Object> liveWsQuote = streamHub.latestLiveQuote(symbol, 1_500L);
-        if (liveWsQuote != null) {
-            return liveWsQuote;
+        if (streamHub.hasQuoteMetadata(symbol)) {
+            Map<String, Object> liveWsQuote = streamHub.latestLiveQuote(symbol, 1_500L);
+            if (liveWsQuote != null) {
+                return liveWsQuote;
+            }
         }
         long nowMs = System.currentTimeMillis();
         CachedPayload cached = quoteCache.get(symbol);
@@ -245,9 +251,10 @@ public class MarketController {
 
             Map<String, Object> out = buildQuotePayload(
                     symbol, now, premiumFut.join(), bookFut.join(), tickerFut.join());
-            streamHub.seedQuote(symbol, out);
+            streamHub.refreshFromRest(symbol, out);
             putBoundedCache(quoteCache, symbol, System.currentTimeMillis(), out, MAX_QUOTE_CACHE_ENTRIES);
-            return out;
+            Map<String, Object> mergedLive = streamHub.latestLiveQuote(symbol, 1_500L);
+            return mergedLive != null ? mergedLive : out;
         } catch (Exception primaryIgnored) {
             try {
                 CompletableFuture<JsonNode> bookFut = CompletableFuture.supplyAsync(
@@ -256,9 +263,10 @@ public class MarketController {
                         () -> fetchUnchecked(binanceVisionHttp, "/api/v3/ticker/24hr?symbol=" + encoded));
 
                 Map<String, Object> out = buildQuotePayload(symbol, now, null, bookFut.join(), tickerFut.join());
-                streamHub.seedQuote(symbol, out);
+                streamHub.refreshFromRest(symbol, out);
                 putBoundedCache(quoteCache, symbol, System.currentTimeMillis(), out, MAX_QUOTE_CACHE_ENTRIES);
-                return out;
+                Map<String, Object> mergedLive = streamHub.latestLiveQuote(symbol, 1_500L);
+                return mergedLive != null ? mergedLive : out;
             } catch (Exception fallbackIgnored) {
                 Map<String, Object> stale = resolveStaleRealQuote(symbol, now);
                 if (stale != null) {
@@ -382,7 +390,7 @@ public class MarketController {
                 + ":" + (startTime != null ? startTime : "-")
                 + ":" + (endTime != null ? endTime : "-");
         long nowMs = System.currentTimeMillis();
-        long cacheTtlMs = historicalWindow ? 10_000L : CANDLE_CACHE_TTL_MS;
+        long cacheTtlMs = endTime != null ? 10_000L : CANDLE_CACHE_TTL_MS;
 
         CachedPayload cached = candleCache.get(cacheKey);
         if (cached != null && (nowMs - cached.timestampMs()) < cacheTtlMs) {
@@ -429,7 +437,7 @@ public class MarketController {
 
     @SuppressWarnings("unchecked")
     private Map<String, Object> withLiveLastBar(String symbol, Map<String, Object> payload) {
-        String liveLastStr = streamHub.latestLiveLastPrice(symbol, 2_000L);
+        String liveLastStr = streamHub.latestLiveLastPrice(symbol, 5_000L);
         if (liveLastStr == null || payload == null) {
             return payload;
         }
@@ -834,11 +842,28 @@ public class MarketController {
     }
 
     private Map<String, Object> fallbackCandles(String symbol, String interval, int limit) {
-        long nowEpochSec = (Instant.now().getEpochSecond() / 60) * 60;
+        long stepSec = switch (interval) {
+            case "3m" -> 180L;
+            case "5m" -> 300L;
+            case "15m" -> 900L;
+            case "30m" -> 1_800L;
+            case "1h" -> 3_600L;
+            case "2h" -> 7_200L;
+            case "4h" -> 14_400L;
+            case "6h" -> 21_600L;
+            case "8h" -> 28_800L;
+            case "12h" -> 43_200L;
+            case "1d" -> 86_400L;
+            case "3d" -> 259_200L;
+            case "1w" -> 604_800L;
+            case "1M" -> 2_592_000L;
+            default -> 60L;
+        };
+        long nowEpochSec = (Instant.now().getEpochSecond() / stepSec) * stepSec;
         List<Map<String, Object>> bars = new ArrayList<>(limit);
         double base = "ETHUSDT".equalsIgnoreCase(symbol) ? 3420.0 : 71400.0;
         for (int i = limit - 1; i >= 0; i--) {
-            long openSec = nowEpochSec - (i * 60L);
+            long openSec = nowEpochSec - (i * stepSec);
             double wave = Math.sin(i * 0.35) * (base * 0.0025);
             double open = base + wave;
             double close = open + Math.cos(i * 0.5) * (base * 0.0012);
@@ -848,7 +873,7 @@ public class MarketController {
             double takerBuyVol = 42.18 * Math.max(0.05, Math.min(0.95, clv));
             bars.add(Map.of(
                     "openTime", Instant.ofEpochSecond(openSec).toString(),
-                    "closeTime", Instant.ofEpochSecond(openSec + 59).toString(),
+                    "closeTime", Instant.ofEpochSecond(openSec + stepSec - 1).toString(),
                     "open", String.format(Locale.US, "%.2f", open),
                     "high", String.format(Locale.US, "%.2f", high),
                     "low", String.format(Locale.US, "%.2f", low),

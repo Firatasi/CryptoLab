@@ -59,6 +59,7 @@ public class BinanceFuturesStreamHub {
 
     private final ConcurrentHashMap<String, LiveSymbolState> liveStates = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, WsSessionHandle> symbolSockets = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Long> symbolLastTouchedMs = new ConcurrentHashMap<>();
     private final CopyOnWriteArrayList<SseSubscription> subscriptions = new CopyOnWriteArrayList<>();
 
     private volatile WsSessionHandle marketSocket;
@@ -87,8 +88,16 @@ public class BinanceFuturesStreamHub {
     }
 
     public void touchSymbol(String symbol) {
+        if (symbol != null && !symbol.isBlank()) {
+            symbolLastTouchedMs.put(symbol, System.currentTimeMillis());
+        }
         ensureMarketSocket();
         ensureSymbolSocket(symbol);
+    }
+
+    public boolean hasQuoteMetadata(String symbol) {
+        LiveSymbolState state = liveStates.get(symbol);
+        return state != null && state.hasQuoteMetadata(System.currentTimeMillis());
     }
 
     public void markWatchlistActive() {
@@ -105,6 +114,17 @@ public class BinanceFuturesStreamHub {
             return;
         }
         state.applySeed(payload);
+    }
+
+    public void refreshFromRest(String symbol, Map<String, Object> payload) {
+        if (symbol == null || payload == null) {
+            return;
+        }
+        LiveSymbolState state = getOrCreateState(symbol);
+        if (state == null) {
+            return;
+        }
+        state.applyRestRefresh(payload, System.currentTimeMillis());
     }
 
     public Map<String, Object> latestLiveQuote(String symbol, long maxAgeMs) {
@@ -136,22 +156,37 @@ public class BinanceFuturesStreamHub {
         for (Map<String, Object> row : baseList) {
             String sym = String.valueOf(row.getOrDefault("symbol", ""));
             LiveSymbolState state = liveStates.get(sym);
-            if (state == null || (nowMs - state.tickerUpdatedAtMs > 20_000L && nowMs - state.receivedAtMs > 20_000L)) {
+            if (state == null) {
+                updated.add(row);
+                continue;
+            }
+            boolean hasFreshTrade = state.lastAggTradeAtMs > 0L && (nowMs - state.lastAggTradeAtMs) <= 10_000L;
+            boolean hasFreshMark = (state.lastMarkPriceAtMs > 0L && (nowMs - state.lastMarkPriceAtMs) <= 10_000L)
+                    || (state.lastSeededAtMs > 0L && (nowMs - state.lastSeededAtMs) <= 5_000L);
+            boolean hasFreshTicker24h = state.tickerUpdatedAtMs > 0L
+                    && (nowMs - state.tickerUpdatedAtMs) <= 20_000L;
+            if (!hasFreshTrade && !hasFreshMark && !hasFreshTicker24h) {
                 updated.add(row);
                 continue;
             }
             Map<String, Object> copy = new LinkedHashMap<>(row);
-            if (state.lastPrice != null) copy.put("lastPrice", state.lastPrice);
-            if (state.markPrice != null) copy.put("markPrice", state.markPrice);
-            if (state.indexPrice != null) copy.put("indexPrice", state.indexPrice);
-            if (state.fundingRate != null) copy.put("fundingRate", state.fundingRate);
-            if (state.priceChange != null) copy.put("priceChange", state.priceChange);
-            if (state.priceChangePercent != null) copy.put("priceChangePercent", state.priceChangePercent);
-            if (state.high24h != null) copy.put("highPrice", state.high24h);
-            if (state.low24h != null) copy.put("lowPrice", state.low24h);
-            if (state.volume24h != null) copy.put("volume", state.volume24h);
-            if (state.quoteVolume24h != null) copy.put("quoteVolume", state.quoteVolume24h);
-            if (state.tradeCount > 0L) copy.put("tradeCount", state.tradeCount);
+            if ((hasFreshTrade || hasFreshTicker24h) && state.lastPrice != null) {
+                copy.put("lastPrice", state.lastPrice);
+            }
+            if (hasFreshMark) {
+                if (state.markPrice != null) copy.put("markPrice", state.markPrice);
+                if (state.indexPrice != null) copy.put("indexPrice", state.indexPrice);
+                if (state.fundingRate != null) copy.put("fundingRate", state.fundingRate);
+            }
+            if (hasFreshTicker24h) {
+                if (state.priceChange != null) copy.put("priceChange", state.priceChange);
+                if (state.priceChangePercent != null) copy.put("priceChangePercent", state.priceChangePercent);
+                if (state.high24h != null) copy.put("highPrice", state.high24h);
+                if (state.low24h != null) copy.put("lowPrice", state.low24h);
+                if (state.volume24h != null) copy.put("volume", state.volume24h);
+                if (state.quoteVolume24h != null) copy.put("quoteVolume", state.quoteVolume24h);
+                if (state.tradeCount > 0L) copy.put("tradeCount", state.tradeCount);
+            }
             updated.add(copy);
         }
         return updated;
@@ -166,6 +201,9 @@ public class BinanceFuturesStreamHub {
             Supplier<Map<String, Object>> fallbackSupplier,
             Runnable onRelease
     ) throws IOException {
+        if (symbol != null && !symbol.isBlank()) {
+            symbolLastTouchedMs.put(symbol, System.currentTimeMillis());
+        }
         ensureMarketSocket();
         ensureSymbolSocket(symbol);
 
@@ -304,11 +342,15 @@ public class BinanceFuturesStreamHub {
             return;
         }
         if (!symbolSockets.containsKey(symbol) && symbolSockets.size() >= MAX_SYMBOL_SOCKETS) {
+            evictLeastRecentlyUsedSymbolSocket();
+        }
+        if (!symbolSockets.containsKey(symbol) && symbolSockets.size() >= MAX_SYMBOL_SOCKETS) {
             return;
         }
         String streamSym = symbol.toLowerCase(Locale.ROOT);
         URI uri = URI.create(
                 "wss://" + BINANCE_WS_HOST + "/stream?streams="
+                        + streamSym + "@trade/"
                         + streamSym + "@aggTrade/"
                         + streamSym + "@bookTicker/"
                         + streamSym + "@markPrice@1s"
@@ -385,6 +427,29 @@ public class BinanceFuturesStreamHub {
         }
     }
 
+    private void evictLeastRecentlyUsedSymbolSocket() {
+        String oldestSym = null;
+        long oldestMs = Long.MAX_VALUE;
+        for (String sym : symbolSockets.keySet()) {
+            boolean hasSse = subscriptions.stream().anyMatch(s -> !s.closed.get() && sym.equals(s.symbol));
+            if (hasSse) {
+                continue;
+            }
+            long touched = symbolLastTouchedMs.getOrDefault(sym, 0L);
+            if (touched < oldestMs) {
+                oldestMs = touched;
+                oldestSym = sym;
+            }
+        }
+        if (oldestSym != null) {
+            WsSessionHandle removed = symbolSockets.remove(oldestSym);
+            symbolLastTouchedMs.remove(oldestSym);
+            if (removed != null) {
+                removed.closeQuietly();
+            }
+        }
+    }
+
     private void cleanupIdleSockets() {
         long nowMs = System.currentTimeMillis();
         Set<String> activeSymbols = ConcurrentHashMap.newKeySet();
@@ -395,15 +460,19 @@ public class BinanceFuturesStreamHub {
         }
 
         for (Map.Entry<String, WsSessionHandle> entry : symbolSockets.entrySet()) {
-            if (!activeSymbols.contains(entry.getKey())) {
-                WsSessionHandle removed = symbolSockets.remove(entry.getKey());
+            String sym = entry.getKey();
+            long lastTouched = symbolLastTouchedMs.getOrDefault(sym, 0L);
+            boolean recentlyTouched = (nowMs - lastTouched) <= TICKER_IDLE_CLOSE_MS;
+            if (!activeSymbols.contains(sym) && !recentlyTouched) {
+                WsSessionHandle removed = symbolSockets.remove(sym);
+                symbolLastTouchedMs.remove(sym);
                 if (removed != null) {
                     removed.closeQuietly();
                 }
             } else if (wsEnabled) {
                 WsSessionHandle h = entry.getValue();
                 if (!h.isActiveOrCoolingDown()) {
-                    ensureSymbolSocket(entry.getKey());
+                    ensureSymbolSocket(sym);
                 }
             }
         }
@@ -459,11 +528,13 @@ public class BinanceFuturesStreamHub {
                 return;
             }
             long nowMs = System.currentTimeMillis();
-            if (streamName.endsWith("@aggTrade")) {
+            String eventType = data.path("e").asText("");
+            if (streamName.endsWith("@trade") || streamName.endsWith("@aggTrade")
+                    || "trade".equals(eventType) || "aggTrade".equals(eventType)) {
                 state.applyAggTrade(data, nowMs);
-            } else if (streamName.endsWith("@bookTicker")) {
+            } else if (streamName.endsWith("@bookTicker") || "bookTicker".equals(eventType)) {
                 state.applyBookTicker(data, nowMs);
-            } else if (streamName.contains("@markPrice")) {
+            } else if (streamName.contains("@markPrice") || "markPriceUpdate".equals(eventType)) {
                 state.applyMarkPriceUpdate(data, nowMs);
             }
         } catch (Exception ignored) {
@@ -622,47 +693,95 @@ public class BinanceFuturesStreamHub {
         private volatile String indexPrice;
         private volatile String bid;
         private volatile String ask;
-        private volatile String fundingRate = "0.00010000";
-        private volatile String priceChange = "0.00";
-        private volatile String priceChangePercent = "0.00";
+        private volatile String fundingRate;
+        private volatile String priceChange;
+        private volatile String priceChangePercent;
         private volatile String high24h;
         private volatile String low24h;
-        private volatile String volume24h = "0";
-        private volatile String quoteVolume24h = "0";
+        private volatile String volume24h;
+        private volatile String quoteVolume24h;
         private volatile long tradeCount = 0L;
         private volatile long sourceTimeMs = 0L;
         private volatile long receivedAtMs = 0L;
         private volatile long lastAggTradeAtMs = 0L;
+        private volatile long lastBookTickerAtMs = 0L;
         private volatile long lastMarkPriceAtMs = 0L;
+        private volatile long lastSeededAtMs = 0L;
         private volatile long tickerUpdatedAtMs = 0L;
 
         private LiveSymbolState(String symbol) {
             this.symbol = symbol;
         }
 
+        private synchronized boolean hasQuoteMetadata(long nowMs) {
+            if (markPrice == null || high24h == null || low24h == null || volume24h == null) {
+                return false;
+            }
+            boolean wsMarkFresh = lastMarkPriceAtMs > 0L && (nowMs - lastMarkPriceAtMs) <= 3_000L;
+            boolean restFresh = lastSeededAtMs > 0L && (nowMs - lastSeededAtMs) <= 2_500L;
+            return (wsMarkFresh && lastSeededAtMs > 0L && (nowMs - lastSeededAtMs) <= 15_000L) || restFresh;
+        }
+
         private synchronized void applySeed(Map<String, Object> payload) {
+            long now = System.currentTimeMillis();
             if (lastPrice == null) lastPrice = strOrNull(payload.get("lastPrice"));
             if (markPrice == null) markPrice = strOrNull(payload.get("markPrice"));
             if (indexPrice == null) indexPrice = strOrNull(payload.get("indexPrice"));
             if (bid == null) bid = strOrNull(payload.get("bid"));
             if (ask == null) ask = strOrNull(payload.get("ask"));
-            String f = strOrNull(payload.get("fundingRate"));
-            if (f != null) fundingRate = f;
-            String pc = strOrNull(payload.get("priceChange"));
-            if (pc != null) priceChange = pc;
-            String pcp = strOrNull(payload.get("priceChangePercent"));
-            if (pcp != null) priceChangePercent = pcp;
+            if (fundingRate == null) fundingRate = strOrNull(payload.get("fundingRate"));
+            if (priceChange == null) priceChange = strOrNull(payload.get("priceChange"));
+            if (priceChangePercent == null) priceChangePercent = strOrNull(payload.get("priceChangePercent"));
             if (high24h == null) high24h = strOrNull(payload.get("high24h"));
             if (low24h == null) low24h = strOrNull(payload.get("low24h"));
-            String v = strOrNull(payload.get("volume24h"));
-            if (v != null) volume24h = v;
-            String qv = strOrNull(payload.get("quoteVolume24h"));
-            if (qv != null) quoteVolume24h = qv;
+            if (volume24h == null) volume24h = strOrNull(payload.get("volume24h"));
+            if (quoteVolume24h == null) quoteVolume24h = strOrNull(payload.get("quoteVolume24h"));
+            lastSeededAtMs = now;
             if (receivedAtMs == 0L) {
-                long now = System.currentTimeMillis();
                 receivedAtMs = now;
                 sourceTimeMs = now;
             }
+        }
+
+        private synchronized void applyRestRefresh(Map<String, Object> payload, long nowMs) {
+            String restLast = strOrNull(payload.get("lastPrice"));
+            if (restLast != null && (lastPrice == null || lastAggTradeAtMs == 0L || (nowMs - lastAggTradeAtMs) > 2_000L)) {
+                lastPrice = restLast;
+            }
+            String restBid = strOrNull(payload.get("bid"));
+            String restAsk = strOrNull(payload.get("ask"));
+            if (restBid != null && (bid == null || lastBookTickerAtMs == 0L || (nowMs - lastBookTickerAtMs) > 1_500L)) {
+                bid = restBid;
+            }
+            if (restAsk != null && (ask == null || lastBookTickerAtMs == 0L || (nowMs - lastBookTickerAtMs) > 1_500L)) {
+                ask = restAsk;
+            }
+            if (markPrice == null || lastMarkPriceAtMs == 0L || (nowMs - lastMarkPriceAtMs) > 2_000L) {
+                String restMark = strOrNull(payload.get("markPrice"));
+                if (restMark != null) markPrice = restMark;
+                String restIndex = strOrNull(payload.get("indexPrice"));
+                if (restIndex != null) indexPrice = restIndex;
+                String restFunding = strOrNull(payload.get("fundingRate"));
+                if (restFunding != null) fundingRate = restFunding;
+            }
+            if (tickerUpdatedAtMs == 0L || (nowMs - tickerUpdatedAtMs) > 2_000L) {
+                String pc = strOrNull(payload.get("priceChange"));
+                if (pc != null) priceChange = pc;
+                String pcp = strOrNull(payload.get("priceChangePercent"));
+                if (pcp != null) priceChangePercent = pcp;
+                String h = strOrNull(payload.get("high24h"));
+                if (h != null) high24h = h;
+                String l = strOrNull(payload.get("low24h"));
+                if (l != null) low24h = l;
+                String v = strOrNull(payload.get("volume24h"));
+                if (v != null) volume24h = v;
+                String qv = strOrNull(payload.get("quoteVolume24h"));
+                if (qv != null) quoteVolume24h = qv;
+            }
+            lastSeededAtMs = nowMs;
+            receivedAtMs = Math.max(receivedAtMs, nowMs);
+            sourceTimeMs = Math.max(sourceTimeMs, nowMs);
+            version.incrementAndGet();
         }
 
         private synchronized void applyAggTrade(JsonNode data, long nowMs) {
@@ -685,22 +804,18 @@ public class BinanceFuturesStreamHub {
             }
             this.bid = nextBid;
             this.ask = nextAsk;
-            if (this.lastPrice == null || (nowMs - this.lastAggTradeAtMs) > 250L) {
+            this.lastBookTickerAtMs = nowMs;
+            // Gerçek son işlem (aggTrade) veya markPrice akışı varsa asla bookTicker bid/midpoint ile ezme;
+            // yalnızca ilk bootstrap sırasında henüz fiyat yoksa geçici başlangıç değeri sağla.
+            if (this.lastPrice == null) {
                 this.lastPrice = nextBid;
             }
-            boolean markStale = (nowMs - this.lastMarkPriceAtMs) > 1000L;
-            if (this.markPrice == null || markStale || this.indexPrice == null) {
+            if (this.markPrice == null) {
                 String midpoint = nonBlankNormalized(new java.math.BigDecimal(nextBid)
                         .add(new java.math.BigDecimal(nextAsk))
                         .multiply(new java.math.BigDecimal("0.5"))
                         .toPlainString());
-                String fallbackMark = midpoint != null ? midpoint : nextBid;
-                if (this.markPrice == null || markStale) {
-                    this.markPrice = fallbackMark;
-                }
-                if (this.indexPrice == null || markStale) {
-                    this.indexPrice = fallbackMark;
-                }
+                this.markPrice = midpoint != null ? midpoint : nextBid;
             }
             this.sourceTimeMs = data.path("E").asLong(nowMs);
             this.receivedAtMs = nowMs;
@@ -772,13 +887,13 @@ public class BinanceFuturesStreamHub {
             out.put("bid", effBid);
             out.put("ask", effAsk);
             out.put("indexPrice", indexPrice != null ? indexPrice : effMark);
-            out.put("fundingRate", fundingRate);
-            out.put("priceChange", priceChange);
-            out.put("priceChangePercent", priceChangePercent);
+            out.put("fundingRate", fundingRate != null ? fundingRate : "0.00010000");
+            out.put("priceChange", priceChange != null ? priceChange : "0.00");
+            out.put("priceChangePercent", priceChangePercent != null ? priceChangePercent : "0.00");
             out.put("high24h", high24h != null ? high24h : effLast);
             out.put("low24h", low24h != null ? low24h : effLast);
-            out.put("volume24h", volume24h);
-            out.put("quoteVolume24h", quoteVolume24h);
+            out.put("volume24h", volume24h != null ? volume24h : "0");
+            out.put("quoteVolume24h", quoteVolume24h != null ? quoteVolume24h : "0");
             long srcMs = sourceTimeMs > 0L ? sourceTimeMs : nowMs;
             out.put("sourceTime", Instant.ofEpochMilli(srcMs).toString());
             out.put("receivedAt", Instant.ofEpochMilli(nowMs).toString());

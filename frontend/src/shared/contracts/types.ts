@@ -113,7 +113,22 @@ export interface AuthenticatedUser {
 // ============================================================================
 
 export type MarketQuality = 'FRESH' | 'STALE' | 'GAP' | 'WARMING' | 'UNAVAILABLE';
-export type CandleInterval = '1m' | '5m' | '15m' | '1h' | '4h' | '1d';
+export type CandleInterval =
+  | '1m'
+  | '3m'
+  | '5m'
+  | '15m'
+  | '30m'
+  | '1h'
+  | '2h'
+  | '4h'
+  | '6h'
+  | '8h'
+  | '12h'
+  | '1d'
+  | '3d'
+  | '1w'
+  | '1M';
 
 export interface InstrumentCapabilities {
   dataSupported: boolean;
@@ -308,6 +323,8 @@ export interface CommandStatusView {
   sessionId: UuidString;
   orderId?: UuidString | null;
   positionId?: UuidString | null;
+  symbol?: string | null;
+  side?: PositionSide | string | null;
   status: CommandLifecycleStatus;
   reason?: string | null;
   rejectCode?: string | null;
@@ -315,6 +332,9 @@ export interface CommandStatusView {
   fillPrice?: DecimalString | null;
   filledQuantity?: DecimalString | null;
   feeCharged?: DecimalString | null;
+  grossPnl?: DecimalString | null;
+  realizedPnl?: DecimalString | null;
+  partial?: boolean;
   updatedAt: IsoTimestamp;
 }
 
@@ -552,6 +572,50 @@ export interface TradeHistoryResponse {
   nextCursor: string | null;
   coverage: ProjectionCoverage | string;
   projectionAsOf: IsoTimestamp | null;
+}
+
+export interface ClosedTradeItem {
+  id: string;
+  positionId: UuidString;
+  sessionId: UuidString;
+  instrumentId: UuidString;
+  symbol: string;
+  side: PositionSide;
+  status: 'CLOSED' | 'PARTIAL_CLOSED' | 'LIQUIDATED' | string;
+  quantity: DecimalString;
+  entryPrice: DecimalString;
+  closePrice: DecimalString | null;
+  horizonSeconds: number | null;
+  expiryPolicy: string | null;
+  deadlineAt: IsoTimestamp | null;
+  openedAt: IsoTimestamp;
+  closedAt: IsoTimestamp | null;
+  exitReason: string | null;
+  earlyClosed: boolean;
+  realizedPnl: DecimalString;
+  openFee: DecimalString;
+  closeFee: DecimalString;
+  totalFees: DecimalString;
+  signedFunding: DecimalString;
+  liquidationFees: DecimalString;
+  netRealizedPnl: DecimalString;
+}
+
+export interface ClosedTradesResponse {
+  sessionId: UuidString;
+  currency: string;
+  items: ClosedTradeItem[];
+  summary: {
+    closedCount: number;
+    winCount: number;
+    lossCount: number;
+    realizedPnl: DecimalString;
+    totalFees: DecimalString;
+    signedFunding: DecimalString;
+    liquidationFees: DecimalString;
+    netRealizedPnl: DecimalString;
+  };
+  asOf: IsoTimestamp;
 }
 
 // ============================================================================

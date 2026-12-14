@@ -19,12 +19,47 @@ export interface LiveQuoteSnapshot extends MarketSnapshot {
 
 const INTERVAL_MS: Record<CandleInterval, number> = {
   '1m': 60_000,
+  '3m': 180_000,
   '5m': 300_000,
   '15m': 900_000,
+  '30m': 1_800_000,
   '1h': 3_600_000,
+  '2h': 7_200_000,
   '4h': 14_400_000,
+  '6h': 21_600_000,
+  '8h': 28_800_000,
+  '12h': 43_200_000,
   '1d': 86_400_000,
+  '3d': 259_200_000,
+  '1w': 604_800_000,
+  '1M': 2_592_000_000,
 };
+
+function computeCandleBucketBounds(
+  interval: CandleInterval,
+  timestampMs: number
+): { openMs: number; closeMs: number } | null {
+  if (!Number.isFinite(timestampMs)) {
+    return null;
+  }
+  const d = new Date(timestampMs);
+  if (interval === '1M') {
+    const openMs = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1);
+    const nextOpenMs = Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1);
+    return { openMs, closeMs: nextOpenMs - 1 };
+  }
+  if (interval === '1w') {
+    const daySinceMonday = (d.getUTCDay() + 6) % 7;
+    const openMs = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() - daySinceMonday);
+    return { openMs, closeMs: openMs + 7 * 86_400_000 - 1 };
+  }
+  const intervalMs = INTERVAL_MS[interval];
+  if (!intervalMs) {
+    return null;
+  }
+  const openMs = Math.floor(timestampMs / intervalMs) * intervalMs;
+  return { openMs, closeMs: openMs + intervalMs - 1 };
+}
 
 const UUID_TO_SYMBOL: Record<string, string> = {
   '11111111-1111-4111-8111-111111111111': 'BTCUSDT',
@@ -66,38 +101,157 @@ function instrumentsMatch(a: string | undefined, b: string | undefined): boolean
 
 function mergeQuoteTick(
   prev: LiveQuoteSnapshot | undefined,
-  next: LiveQuoteSnapshot
+  next: Partial<LiveQuoteSnapshot>
 ): LiveQuoteSnapshot {
-  if (!prev) {
-    return next;
-  }
+  const base = prev ?? ({} as Partial<LiveQuoteSnapshot>);
   return {
-    ...prev,
+    ...base,
     ...next,
-    indexPrice: next.indexPrice ?? prev.indexPrice,
-    fundingRate: next.fundingRate ?? prev.fundingRate,
-    priceChange: next.priceChange ?? prev.priceChange,
-    priceChangePercent: next.priceChangePercent ?? prev.priceChangePercent,
-    high24h: next.high24h ?? prev.high24h,
-    low24h: next.low24h ?? prev.low24h,
-    quoteVolume24h: next.quoteVolume24h ?? prev.quoteVolume24h,
+    instrumentId: next.instrumentId ?? base.instrumentId ?? '',
+    symbol: next.symbol ?? base.symbol ?? '',
+    markPrice: next.markPrice ?? base.markPrice ?? next.lastPrice ?? '0',
+    lastPrice: next.lastPrice ?? base.lastPrice ?? next.bid ?? null,
+    bid: next.bid ?? base.bid ?? null,
+    ask: next.ask ?? base.ask ?? null,
+    indexPrice: next.indexPrice ?? base.indexPrice,
+    fundingRate: next.fundingRate ?? base.fundingRate,
+    priceChange: next.priceChange ?? base.priceChange,
+    priceChangePercent: next.priceChangePercent ?? base.priceChangePercent,
+    high24h: next.high24h ?? base.high24h,
+    low24h: next.low24h ?? base.low24h,
+    quoteVolume24h: next.quoteVolume24h ?? base.quoteVolume24h,
+    sourceTime: next.sourceTime ?? base.sourceTime ?? new Date().toISOString(),
+    receivedAt: next.receivedAt ?? base.receivedAt ?? new Date().toISOString(),
+    sequence: next.sequence ?? base.sequence ?? 0,
+    quality: next.quality ?? base.quality ?? 'FRESH',
   };
+}
+
+function positiveDecimalString(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const num = Number(trimmed);
+  return Number.isFinite(num) && num > 0 ? trimmed : null;
+}
+
+export interface ParsedBinanceStreamTick {
+  quotePatch: Partial<LiveQuoteSnapshot>;
+  hasTradePrice: boolean;
+}
+
+/**
+ * Binance USD-M Futures birleşik WebSocket karesini (`@aggTrade`, `@bookTicker`, `@markPrice@1s`) ayrıştırır.
+ * Son işlem (`lastPrice`), Mark Fiyatı (`markPrice`) ve Bid/Ask alanları birbirini asla ezmez.
+ */
+export function parseBinanceCombinedStreamFrame(
+  rawJson: string,
+  instrumentId: string,
+  canonicalSymbol: string,
+  nowIso = new Date().toISOString()
+): ParsedBinanceStreamTick | null {
+  let root: { stream?: string; data?: Record<string, unknown> } & Record<string, unknown>;
+  try {
+    root = JSON.parse(rawJson);
+  } catch {
+    return null;
+  }
+  if (!root || typeof root !== 'object') {
+    return null;
+  }
+
+  const streamName = typeof root.stream === 'string' ? root.stream : '';
+  const data =
+    root.data && typeof root.data === 'object' ? root.data : (root as Record<string, unknown>);
+  const eventType = typeof data.e === 'string' ? data.e : '';
+  const tradeMs = Number(data.E ?? data.T ?? Date.now());
+  const sourceTime = Number.isFinite(tradeMs) ? new Date(tradeMs).toISOString() : nowIso;
+
+  if (
+    streamName.endsWith('@trade') ||
+    streamName.endsWith('@aggTrade') ||
+    eventType === 'trade' ||
+    eventType === 'aggTrade'
+  ) {
+    const tradePrice = positiveDecimalString(data.p);
+    if (!tradePrice) {
+      return null;
+    }
+    return {
+      hasTradePrice: true,
+      quotePatch: {
+        instrumentId,
+        symbol: canonicalSymbol,
+        lastPrice: tradePrice,
+        sourceTime,
+        receivedAt: nowIso,
+        quality: 'FRESH',
+      },
+    };
+  }
+
+  if (streamName.includes('@markPrice') || eventType === 'markPriceUpdate') {
+    const markPrice = positiveDecimalString(data.p);
+    if (!markPrice) {
+      return null;
+    }
+    const indexPrice = positiveDecimalString(data.i);
+    const fundingRate = typeof data.r === 'string' && data.r.trim() ? data.r.trim() : null;
+    const quotePatch: Partial<LiveQuoteSnapshot> = {
+      instrumentId,
+      symbol: canonicalSymbol,
+      markPrice,
+      sourceTime,
+      receivedAt: nowIso,
+      quality: 'FRESH',
+    };
+    if (indexPrice) {
+      quotePatch.indexPrice = indexPrice;
+    }
+    if (fundingRate) {
+      quotePatch.fundingRate = fundingRate;
+    }
+    return {
+      hasTradePrice: false,
+      quotePatch,
+    };
+  }
+
+  if (
+    streamName.endsWith('@bookTicker') ||
+    (typeof data.b === 'string' && typeof data.a === 'string')
+  ) {
+    const bidPrice = positiveDecimalString(data.b);
+    const askPrice = positiveDecimalString(data.a);
+    if (!bidPrice) {
+      return null;
+    }
+    return {
+      hasTradePrice: false,
+      quotePatch: {
+        instrumentId,
+        symbol: canonicalSymbol,
+        bid: bidPrice,
+        ask: askPrice ?? bidPrice,
+        sourceTime,
+        receivedAt: nowIso,
+        quality: 'FRESH',
+      },
+    };
+  }
+
+  return null;
 }
 
 function sanitizeQuoteSnapshotPrice(
   snapshot: Partial<LiveQuoteSnapshot>
 ): Partial<LiveQuoteSnapshot> {
-  if (typeof snapshot.bid === 'string' && typeof snapshot.ask === 'string') {
-    const bidNum = Number(snapshot.bid);
-    const askNum = Number(snapshot.ask);
-    if (Number.isFinite(bidNum) && bidNum > 0 && Number.isFinite(askNum) && askNum >= bidNum) {
-      const lastNum = Number(snapshot.lastPrice);
-      if (!Number.isFinite(lastNum) || lastNum <= 0 || lastNum < bidNum || lastNum > askNum) {
-        return {
-          ...snapshot,
-          lastPrice: snapshot.bid,
-        };
-      }
+  if (typeof snapshot.lastPrice === 'string') {
+    const lastNum = Number(snapshot.lastPrice);
+    if (!Number.isFinite(lastNum) || lastNum <= 0) {
+      const cleaned = { ...snapshot };
+      delete cleaned.lastPrice;
+      return cleaned;
     }
   }
   return snapshot;
@@ -139,7 +293,7 @@ export function useLiveMarketQuoteStream({
   );
 
   const applyIncomingTick = useCallback(
-    (rawParsed: Partial<LiveQuoteSnapshot>) => {
+    (rawParsed: Partial<LiveQuoteSnapshot>, updateCandles = true) => {
       if (!normalizedId) {
         return;
       }
@@ -152,22 +306,28 @@ export function useLiveMarketQuoteStream({
       ) {
         return;
       }
-      if (typeof parsed.lastPrice !== 'string' || !parsed.lastPrice) {
+      if (!parsed.lastPrice && !parsed.markPrice && !parsed.bid && !parsed.ask) {
         return;
       }
       let nextSnapshot: LiveQuoteSnapshot | undefined;
+      let prevLastPrice: string | null | undefined;
       queryClient.setQueryData<LiveQuoteSnapshot>(
         queryKeys.market.quote(normalizedId),
         (prev) => {
+          prevLastPrice = prev?.lastPrice;
           nextSnapshot = mergeQuoteTick(prev, {
             ...parsed,
             instrumentId: prev?.instrumentId ?? parsed.instrumentId ?? normalizedId,
             symbol: prev?.symbol ?? parsed.symbol ?? canonicalSymbol ?? undefined,
-          } as LiveQuoteSnapshot);
+          });
           return nextSnapshot;
         }
       );
-      if (nextSnapshot) {
+      if (
+        updateCandles &&
+        nextSnapshot?.lastPrice &&
+        (Boolean(parsed.lastPrice) || nextSnapshot.lastPrice !== prevLastPrice)
+      ) {
         queryClient.setQueriesData<CandleSeriesResponse>(
           { queryKey: ['market', 'candles', normalizedId] },
           (prev) => mergeLiveSnapshotIntoCandles(prev, nextSnapshot)
@@ -189,7 +349,7 @@ export function useLiveMarketQuoteStream({
       }
       try {
         const parsed = JSON.parse(event.data) as Partial<LiveQuoteSnapshot>;
-        applyTickRef.current(parsed);
+        applyTickRef.current(parsed, true);
       } catch {
         // Geçersiz JSON karesini yoksay; SSE sequence guard / REST yedek döngüsü tutarlılığı korur.
       }
@@ -214,13 +374,14 @@ export function useLiveMarketQuoteStream({
     let socket: WebSocket | null = null;
     let lastPushedAt = 0;
     let pendingPayload: Partial<LiveQuoteSnapshot> | null = null;
+    let pendingHasTrade = false;
     let flushTimer: ReturnType<typeof setTimeout> | null = null;
 
-    const pushTick = (payload: Partial<LiveQuoteSnapshot>) => {
+    const pushTick = (payload: Partial<LiveQuoteSnapshot>, hasTradePrice: boolean) => {
       const now = Date.now();
       lastPushedAt = now;
       setLastWsTickAt(now);
-      applyTickRef.current(payload);
+      applyTickRef.current(payload, hasTradePrice);
     };
 
     const flushPending = () => {
@@ -229,13 +390,16 @@ export function useLiveMarketQuoteStream({
         return;
       }
       const next = pendingPayload;
+      const shouldUpdateCandles = pendingHasTrade;
       pendingPayload = null;
-      pushTick(next);
+      pendingHasTrade = false;
+      pushTick(next, shouldUpdateCandles);
     };
 
     try {
+      const streamSym = canonicalSymbol.toLowerCase();
       socket = new WebSocket(
-        `wss://fstream.binance.com/ws/${canonicalSymbol.toLowerCase()}@bookTicker`
+        `wss://fstream.binance.com/stream?streams=${streamSym}@trade/${streamSym}@aggTrade/${streamSym}@bookTicker/${streamSym}@markPrice@1s`
       );
       socket.onopen = () => {
         if (!closed) {
@@ -246,49 +410,36 @@ export function useLiveMarketQuoteStream({
         if (closed || typeof msg.data !== 'string') {
           return;
         }
-        try {
-          const frame = JSON.parse(msg.data) as {
-            b?: string;
-            a?: string;
-            E?: number;
-            T?: number;
-          };
-          const bidPrice = typeof frame.b === 'string' ? frame.b.trim() : '';
-          const askPrice = typeof frame.a === 'string' ? frame.a.trim() : '';
-          if (!bidPrice || !(Number(bidPrice) > 0)) {
-            return;
-          }
-          const tradeMs = Number(frame.E ?? frame.T ?? Date.now());
-          const nowIso = new Date().toISOString();
-          const sourceIso = Number.isFinite(tradeMs) ? new Date(tradeMs).toISOString() : nowIso;
-          const payload: Partial<LiveQuoteSnapshot> = {
-            instrumentId: normalizedId,
-            symbol: canonicalSymbol,
-            lastPrice: bidPrice,
-            markPrice: bidPrice,
-            bid: bidPrice,
-            ask: askPrice && Number(askPrice) > 0 ? askPrice : bidPrice,
-            sourceTime: sourceIso,
-            receivedAt: nowIso,
-            quality: 'FRESH',
-          };
+        const parsedTick = parseBinanceCombinedStreamFrame(
+          msg.data,
+          normalizedId,
+          canonicalSymbol
+        );
+        if (!parsedTick) {
+          return;
+        }
 
-          const elapsed = Date.now() - lastPushedAt;
-          if (elapsed >= DIRECT_WS_MIN_INTERVAL_MS) {
-            if (flushTimer) {
-              clearTimeout(flushTimer);
-              flushTimer = null;
-            }
-            pendingPayload = null;
-            pushTick(payload);
-          } else {
-            pendingPayload = payload;
-            if (!flushTimer) {
-              flushTimer = setTimeout(flushPending, DIRECT_WS_MIN_INTERVAL_MS - elapsed);
-            }
+        const elapsed = Date.now() - lastPushedAt;
+        if (elapsed >= DIRECT_WS_MIN_INTERVAL_MS) {
+          if (flushTimer) {
+            clearTimeout(flushTimer);
+            flushTimer = null;
           }
-        } catch {
-          // Bireysel bozuk kareyi yoksay
+          const combined = pendingPayload
+            ? { ...pendingPayload, ...parsedTick.quotePatch }
+            : parsedTick.quotePatch;
+          const hasTrade = pendingHasTrade || parsedTick.hasTradePrice;
+          pendingPayload = null;
+          pendingHasTrade = false;
+          pushTick(combined, hasTrade);
+        } else {
+          pendingPayload = pendingPayload
+            ? { ...pendingPayload, ...parsedTick.quotePatch }
+            : parsedTick.quotePatch;
+          pendingHasTrade = pendingHasTrade || parsedTick.hasTradePrice;
+          if (!flushTimer) {
+            flushTimer = setTimeout(flushPending, DIRECT_WS_MIN_INTERVAL_MS - elapsed);
+          }
         }
       };
       socket.onerror = () => {
@@ -339,6 +490,17 @@ export function useLiveMarketQuoteStream({
  * Tarihsel boşlukları sentetik olarak doldurmaz; yalnızca mevcut açık barı günceller
  * veya `FRESH` canlı akışta tam bir sonraki komşu zaman dilimine geçtiyse yeni bar açar.
  */
+function latestSnapshotIso(snapshot: MarketSnapshot, fallback: string): string {
+  const srcMs = snapshot.sourceTime ? Date.parse(snapshot.sourceTime) : NaN;
+  const recMs = snapshot.receivedAt ? Date.parse(snapshot.receivedAt) : NaN;
+  if (Number.isFinite(srcMs) && Number.isFinite(recMs)) {
+    return srcMs >= recMs ? snapshot.sourceTime : snapshot.receivedAt;
+  }
+  if (Number.isFinite(srcMs)) return snapshot.sourceTime;
+  if (Number.isFinite(recMs)) return snapshot.receivedAt;
+  return fallback;
+}
+
 export function mergeLiveSnapshotIntoCandles(
   series: CandleSeriesResponse | undefined,
   snapshot: MarketSnapshot | undefined
@@ -363,19 +525,16 @@ export function mergeLiveSnapshotIntoCandles(
     return series;
   }
 
-  const intervalMs = INTERVAL_MS[series.interval];
-  if (!intervalMs) {
-    return series;
-  }
-
   const snapshotTimeMs = Date.parse(snapshot.sourceTime || snapshot.receivedAt);
   const lastBar = series.bars[series.bars.length - 1];
   const lastOpenMs = Date.parse(lastBar.openTime);
-  if (!Number.isFinite(snapshotTimeMs) || !Number.isFinite(lastOpenMs)) {
+  const snapBucket = computeCandleBucketBounds(series.interval, snapshotTimeMs);
+  const lastBucket = computeCandleBucketBounds(series.interval, lastOpenMs);
+  if (!snapBucket || !lastBucket) {
     return series;
   }
 
-  const bucketOpenMs = Math.floor(snapshotTimeMs / intervalMs) * intervalMs;
+  const bucketOpenMs = snapBucket.openMs;
   if (bucketOpenMs < lastOpenMs) {
     return series;
   }
@@ -404,13 +563,14 @@ export function mergeLiveSnapshotIntoCandles(
     };
     return {
       ...series,
-      asOf: snapshot.sourceTime || series.asOf,
+      asOf: latestSnapshotIso(snapshot, series.asOf),
       bars: [...series.bars.slice(0, -1), updatedBar],
     };
   }
 
   // Çoklu bar boşluğu varsa sentetik bar üretme; REST /candles yenilemesinin tamamlamasını bekle.
-  if (bucketOpenMs !== lastOpenMs + intervalMs || snapshot.quality !== 'FRESH') {
+  const expectedNextOpenMs = lastBucket.closeMs + 1;
+  if (bucketOpenMs !== expectedNextOpenMs || snapshot.quality !== 'FRESH') {
     return series;
   }
 
@@ -420,7 +580,7 @@ export function mergeLiveSnapshotIntoCandles(
   };
   const nextOpenBar: CandleBar = {
     openTime: new Date(bucketOpenMs).toISOString(),
-    closeTime: new Date(bucketOpenMs + intervalMs - 1).toISOString(),
+    closeTime: new Date(snapBucket.closeMs).toISOString(),
     open: lastPrice,
     high: lastPrice,
     low: lastPrice,
@@ -431,7 +591,7 @@ export function mergeLiveSnapshotIntoCandles(
 
   return {
     ...series,
-    asOf: snapshot.sourceTime || series.asOf,
+    asOf: latestSnapshotIso(snapshot, series.asOf),
     bars: [...series.bars.slice(0, -1), completedPrevBar, nextOpenBar],
   };
 }
@@ -495,7 +655,8 @@ export function reconcileIncomingCandles(
     };
   }
 
-  if (prevLastOpenMs === nextLastOpenMs + intervalMs) {
+  const nextLastBucket = computeCandleBucketBounds(next.interval, nextLastOpenMs);
+  if (nextLastBucket && prevLastOpenMs === nextLastBucket.closeMs + 1) {
     const completedNextLast: CandleBar = { ...nextLast, isComplete: true };
     return {
       ...next,

@@ -84,6 +84,11 @@ public class AccountSummaryQueryRepository {
 
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public SummaryView querySummary(UUID subject, UUID sessionId) {
+        return querySummary(subject, sessionId, true);
+    }
+
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public SummaryView querySummary(UUID subject, UUID sessionId, boolean syncHealthy) {
         verifySessionOwnershipIfSelected(subject, sessionId);
 
         var params = new MapSqlParameterSource()
@@ -146,6 +151,8 @@ public class AccountSummaryQueryRepository {
                 """, params, Timestamp.class);
 
         Instant asOf = minAsOfTs != null ? minAsOfTs.toInstant() : Instant.now();
+        long lagMs = syncHealthy ? 0L : Math.max(1L, Instant.now().toEpochMilli() - asOf.toEpochMilli());
+        String coverage = syncHealthy ? "READY" : "STALE";
         BigDecimal realized = (BigDecimal) row.get("realized_pnl");
         BigDecimal fees = (BigDecimal) row.get("total_fees");
         BigDecimal funding = (BigDecimal) row.get("signed_funding");
@@ -169,31 +176,36 @@ public class AccountSummaryQueryRepository {
                 fmt(totalNet),
                 fmt(insurance),
                 closedCount,
-                "READY",
+                coverage,
                 asOf,
-                0L
+                lagMs
         );
     }
 
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public TradeHistoryView queryTradeHistory(UUID subject, UUID sessionId, String cursor, int limit) {
+        return queryTradeHistory(subject, sessionId, cursor, limit, true);
+    }
+
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public TradeHistoryView queryTradeHistory(UUID subject, UUID sessionId, String cursor, int limit, boolean syncHealthy) {
         if (limit < 1 || limit > 100) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "INVALID_QUERY");
         }
         verifySessionOwnershipIfSelected(subject, sessionId);
 
-        Instant seekOpenedAt = null;
+        Instant seekSortTime = null;
         UUID seekPositionId = null;
         if (cursor != null && !cursor.isBlank()) {
             var decoded = verifyAndDecodeCursor(cursor, subject, sessionId);
-            seekOpenedAt = decoded.openedAt();
+            seekSortTime = decoded.sortTime();
             seekPositionId = decoded.positionId();
         }
 
         var params = new MapSqlParameterSource()
                 .addValue("subject", subject)
                 .addValue("sessionId", sessionId)
-                .addValue("seekOpenedAt", seekOpenedAt != null ? Timestamp.from(seekOpenedAt) : null)
+                .addValue("seekSortTime", seekSortTime != null ? Timestamp.from(seekSortTime) : null)
                 .addValue("seekPositionId", seekPositionId)
                 .addValue("fetchLimit", limit + 1);
 
@@ -206,9 +218,9 @@ public class AccountSummaryQueryRepository {
                 JOIN session_owners s ON s.session_id = t.session_id
                 WHERE s.owner_id = :subject AND s.mode = 'LIVE_PAPER' AND s.currency = 'USDT'
                   AND (CAST(:sessionId AS uuid) IS NULL OR s.session_id = CAST(:sessionId AS uuid))
-                  AND (CAST(:seekOpenedAt AS timestamptz) IS NULL
-                       OR (t.opened_at, t.position_id) < (CAST(:seekOpenedAt AS timestamptz), CAST(:seekPositionId AS uuid)))
-                ORDER BY t.opened_at DESC, t.position_id DESC
+                  AND (CAST(:seekSortTime AS timestamptz) IS NULL
+                       OR (COALESCE(t.closed_at, t.opened_at), t.position_id) < (CAST(:seekSortTime AS timestamptz), CAST(:seekPositionId AS uuid)))
+                ORDER BY COALESCE(t.closed_at, t.opened_at) DESC, t.position_id DESC
                 LIMIT :fetchLimit
                 """, params, (rs, n) -> new TradeView(
                 rs.getObject("position_id", UUID.class),
@@ -232,7 +244,8 @@ public class AccountSummaryQueryRepository {
         if (rows.size() > limit) {
             pageItems = new ArrayList<>(rows.subList(0, limit));
             TradeView last = pageItems.getLast();
-            nextCursor = encodeCursor(subject, sessionId, last.openedAt(), last.positionId());
+            Instant lastSortTime = last.closedAt() != null ? last.closedAt() : last.openedAt();
+            nextCursor = encodeCursor(subject, sessionId, lastSortTime, last.positionId());
         }
 
         return new TradeHistoryView(
@@ -242,7 +255,7 @@ public class AccountSummaryQueryRepository {
                 "USDT",
                 pageItems,
                 nextCursor,
-                "READY",
+                syncHealthy ? "READY" : "STALE",
                 Instant.now()
         );
     }
@@ -263,10 +276,12 @@ public class AccountSummaryQueryRepository {
         }
     }
 
-    private record DecodedCursor(Instant openedAt, UUID positionId) {}
+    private record DecodedCursor(Instant sortTime, UUID positionId) {}
 
-    public String encodeCursor(UUID owner, UUID session, Instant openedAt, UUID positionId) {
-        String raw = owner + "|" + (session != null ? session : "ALL") + "|" + openedAt.toEpochMilli() + "|" + positionId;
+    public String encodeCursor(UUID owner, UUID session, Instant sortTime, UUID positionId) {
+        String raw = "v2|" + owner + "|" + (session != null ? session : "ALL")
+                + "|" + sortTime.getEpochSecond() + ":" + sortTime.getNano()
+                + "|" + positionId;
         String payloadB64 = Base64.getUrlEncoder().withoutPadding().encodeToString(raw.getBytes(StandardCharsets.UTF_8));
         String sig = hmacHex(payloadB64);
         return payloadB64 + "." + sig;
@@ -285,18 +300,30 @@ public class AccountSummaryQueryRepository {
         }
         try {
             String raw = new String(Base64.getUrlDecoder().decode(payloadB64), StandardCharsets.UTF_8);
-            String[] parts = raw.split("\\|", 4);
-            if (parts.length != 4) {
+            String[] parts = raw.split("\\|", 5);
+            if (parts.length == 5 && "v2".equals(parts[0])) {
+                UUID owner = UUID.fromString(parts[1]);
+                UUID session = "ALL".equals(parts[2]) ? null : UUID.fromString(parts[2]);
+                if (!owner.equals(expectedOwner) || !java.util.Objects.equals(session, expectedSession)) {
+                    throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "CURSOR_SCOPE_MISMATCH");
+                }
+                String[] timeParts = parts[3].split(":", 2);
+                Instant sortTime = Instant.ofEpochSecond(Long.parseLong(timeParts[0]), Long.parseLong(timeParts[1]));
+                UUID positionId = UUID.fromString(parts[4]);
+                return new DecodedCursor(sortTime, positionId);
+            }
+            String[] legacy = raw.split("\\|", 4);
+            if (legacy.length != 4) {
                 throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "INVALID_CURSOR");
             }
-            UUID owner = UUID.fromString(parts[0]);
-            UUID session = "ALL".equals(parts[1]) ? null : UUID.fromString(parts[1]);
+            UUID owner = UUID.fromString(legacy[0]);
+            UUID session = "ALL".equals(legacy[1]) ? null : UUID.fromString(legacy[1]);
             if (!owner.equals(expectedOwner) || !java.util.Objects.equals(session, expectedSession)) {
                 throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "CURSOR_SCOPE_MISMATCH");
             }
-            Instant openedAt = Instant.ofEpochMilli(Long.parseLong(parts[2]));
-            UUID positionId = UUID.fromString(parts[3]);
-            return new DecodedCursor(openedAt, positionId);
+            Instant sortTime = Instant.ofEpochMilli(Long.parseLong(legacy[2]));
+            UUID positionId = UUID.fromString(legacy[3]);
+            return new DecodedCursor(sortTime, positionId);
         } catch (ResponseStatusException e) {
             throw e;
         } catch (Exception e) {

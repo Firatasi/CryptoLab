@@ -321,6 +321,7 @@ class QuantHorizonModel:
         htf_trend_z = x[idx["htf_trend_z"]]
         funding_bps = x[idx["funding_rate_bps"]]
         atr_pct = float(summary.get("atrPct", 0.0))
+        spread_bps = float(summary.get("spreadBps", 0.0))
         dyn_vol = max(float(horizon_vol), atr_pct, 0.0005)
 
         trend_composite = 0.40 * ema_trend_z + 0.25 * ema_macro_z + 0.35 * htf_trend_z
@@ -342,6 +343,7 @@ class QuantHorizonModel:
                 volume_z=volume_z,
                 htf_trend_z=htf_trend_z,
                 funding_bps=funding_bps,
+                spread_bps=spread_bps,
             )
 
         ridge_norm = raw_ridge / max(self.volatility_estimate, 1e-4)
@@ -425,7 +427,7 @@ class QuantHorizonModel:
         reason_codes: list[str] = [model_tag]
         htf_agrees = (direction > 0 and htf_trend_z > 0.25) or (direction < 0 and htf_trend_z < -0.25)
         htf_conflicts = (direction > 0 and htf_trend_z < -0.55) or (direction < 0 and htf_trend_z > 0.55)
-        is_choppy = eff_ratio < 0.18 and abs(ema_trend_z) < 0.50 and abs(bb_z) < 1.80 and extra_chop_escape < 0.65
+        is_choppy = eff_ratio < 0.20 and abs(ema_trend_z) < 0.50 and abs(bb_z) < 1.85 and extra_chop_escape < 0.85
         extreme_stress = vol_regime > 2.85 and atr_pct > 0.065
 
         exhausted_long = direction > 0 and ((rsi_centered > 0.85 and bb_z > 1.55) or bb_z > 2.05)
@@ -475,6 +477,7 @@ class QuantHorizonModel:
         volume_z: float,
         htf_trend_z: float,
         funding_bps: float,
+        spread_bps: float = 0.0,
     ) -> dict[str, Any]:
         """Pure-Python GBDT + Triple-Barrier symmetric ensemble inference."""
         raw_gbdt_z = eval_gbdt_raw(self.gbdt_edge, x)
@@ -518,19 +521,14 @@ class QuantHorizonModel:
                 + w_b * _clip(z_bar, -3.0, 3.0)
                 + w_l * _clip(z_lin, -3.0, 3.0)
             )
-            combined_dir = (
-                0.35 * raw_ens_dir + 0.65 * live_impulse
-                if abs(live_impulse) >= 0.28
-                else 0.60 * raw_ens_dir + 0.40 * live_impulse
-            )
+            impulse_w = 0.0 if self.horizon_seconds <= 60 else (0.08 if self.horizon_seconds <= 900 else 0.16)
+            combined_dir = (1.0 - impulse_w) * raw_ens_dir + impulse_w * _clip(live_impulse, -1.2, 1.2)
             direction = 1.0 if combined_dir >= 0.0 else -1.0
             agree_count = (
-                (1 if (z_edge * direction) > 0.02 else 0)
-                + (1 if (z_bar * direction) > 0.02 else 0)
-                + (1 if (z_lin * direction) > 0.02 else 0)
+                (1 if (z_edge * direction) > 0.04 else 0)
+                + (1 if (z_bar * direction) > 0.04 else 0)
+                + (1 if (z_lin * direction) > 0.04 else 0)
             )
-            if (live_impulse * direction) > 0.15:
-                agree_count += 1
             oppose_count = (
                 (1 if (z_edge * direction) < -0.05 else 0)
                 + (1 if (z_bar * direction) < -0.05 else 0)
@@ -538,50 +536,66 @@ class QuantHorizonModel:
             )
             models_agree = (agree_count >= 2) and (oppose_count == 0)
             abs_dir = abs(combined_dir)
-            if models_agree and abs_dir >= 0.42:
+            if models_agree and abs_dir >= 0.36:
                 base_conv = (
-                    0.535
-                    + 0.14 * _clip((abs_dir - 0.42) / 1.08, 0.0, 1.0)
-                    + (0.02 if agree_count >= 3 else 0.0)
-                    + 0.04 * _clip(eff_ratio, 0.0, 1.0)
+                    0.54
+                    + 0.14 * _clip((abs_dir - 0.36) / 1.14, 0.0, 1.0)
+                    + (0.04 if agree_count == 3 else 0.0)
+                    + 0.05 * _clip(eff_ratio, 0.0, 1.0)
                 )
             elif models_agree:
-                base_conv = 0.42 + 0.08 * _clip(abs_dir / 0.42, 0.0, 1.0) + 0.03 * _clip(eff_ratio, 0.0, 1.0)
+                base_conv = 0.43 + 0.09 * _clip(abs_dir / 0.36, 0.0, 1.0) + 0.03 * _clip(eff_ratio, 0.0, 1.0)
             else:
                 base_conv = 0.32 + 0.10 * _clip(abs_dir, 0.0, 1.0)
         else:
             raw_bar_diff = 0.0
-            agree_count = 2
             p_long_raw = eval_gbdt_prob(self.gbdt_long_win, x)
             p_short_raw = eval_gbdt_prob(self.gbdt_short_win, x)
             ev_long = p_long_raw * self.tp_r_multiple - (1.0 - p_long_raw) - self.fee_r_cost
             ev_short = p_short_raw * self.tp_r_multiple - (1.0 - p_short_raw) - self.fee_r_cost
             edge_z = blended_ret / dyn_vol
-            barrier_z = (p_long_raw - p_short_raw) / 0.08
+            barrier_z = (p_long_raw - p_short_raw) / 0.07
+            lin_agree = (
+                _eval_linear(x, self.logit_mean, self.logit_scale, self.logit_coef, self.logit_intercept) / self.linear_std
+                if self.logit_intercept is not None
+                else 0.0
+            )
             raw_ens_dir = (
-                0.46 * _clip(edge_z, -2.5, 2.5)
-                + 0.44 * _clip(barrier_z, -2.5, 2.5)
-                + 0.10 * _clip(trend_composite, -2.0, 2.0)
+                0.34 * _clip(edge_z, -2.5, 2.5)
+                + 0.50 * _clip(barrier_z, -2.5, 2.5)
+                + 0.16 * _clip(lin_agree if self.logit_intercept is not None else trend_composite, -2.0, 2.0)
             )
-            combined_dir = (
-                0.35 * raw_ens_dir + 0.65 * live_impulse
-                if abs(live_impulse) >= 0.28
-                else 0.60 * raw_ens_dir + 0.40 * live_impulse
-            )
+            impulse_w = 0.0 if self.horizon_seconds <= 60 else (0.08 if self.horizon_seconds <= 900 else 0.16)
+            combined_dir = (1.0 - impulse_w) * raw_ens_dir + impulse_w * _clip(live_impulse, -1.2, 1.2)
             direction = 1.0 if combined_dir >= 0.0 else -1.0
-            models_agree = (edge_z * barrier_z) > 0.0
+            agree_count = (
+                (1 if (edge_z * direction) > 0.03 else 0)
+                + (1 if (barrier_z * direction) > 0.03 else 0)
+                + (1 if (lin_agree * direction) > 0.03 else 0)
+            )
+            oppose_count = (
+                (1 if (edge_z * direction) < -0.06 else 0)
+                + (1 if (barrier_z * direction) < -0.06 else 0)
+                + (1 if (lin_agree * direction) < -0.06 else 0)
+            )
+            models_agree = (agree_count >= 2) and (oppose_count == 0) and (barrier_z * direction) > 0.02
             selected_ev_legacy = ev_long if direction > 0 else ev_short
             base_conv = (
-                0.44
-                + 0.38 * _clip(selected_ev_legacy, -0.30, 0.45)
-                + 0.10 * _clip(abs(combined_dir), 0.0, 1.5)
-                + (0.05 if models_agree else -0.06)
-                + 0.08 * _clip(eff_ratio, 0.0, 1.0)
+                0.48
+                + 0.42 * _clip(selected_ev_legacy, -0.25, 0.50)
+                + 0.09 * _clip(abs(combined_dir), 0.0, 1.5)
+                + (0.06 if models_agree else -0.08)
+                + 0.07 * _clip(eff_ratio, 0.0, 1.0)
             )
 
         flow_signal = (0.45 * taker_imbal_z + 0.35 * cum_delta_z + 0.50 * sweep_score) * direction
         flow_confirms = flow_signal > 0.45
         flow_conflicts = flow_signal < -0.95
+        genuine_squeeze_escape = (
+            1.0
+            if (range_comp_z < -0.35 and flow_confirms and (sweep_score * direction) >= 0.50)
+            else 0.0
+        )
 
         reason_codes, conviction, htf_agrees, is_choppy, extreme_stress = self._score_regime_and_conviction(
             direction=direction,
@@ -596,8 +610,11 @@ class QuantHorizonModel:
             htf_trend_z=htf_trend_z,
             funding_bps=funding_bps,
             model_tag="QUANT_MODEL_V4",
-            extra_chop_escape=abs(sweep_score),
+            extra_chop_escape=genuine_squeeze_escape,
         )
+        if spread_bps > 12.0:
+            conviction -= 0.14
+            reason_codes.append("WIDE_SPREAD_CAUTION")
         if flow_confirms:
             conviction += 0.05
             reason_codes.append("ORDER_FLOW_CONFIRMED")
@@ -625,86 +642,105 @@ class QuantHorizonModel:
             reason_codes.append("TRIPLE_CONFLUENCE_CONFIRMED")
             conviction += 0.06
 
-        if (live_impulse * direction) > 0.15:
-            conviction += 0.05
+        if (live_impulse * direction) > 0.18:
+            conviction += 0.03
             reason_codes.append("IMPULSE_MOMENTUM_ALIGNED")
-        elif (live_impulse * direction) < -0.22 or (
-            (raw_ens_dir * live_impulse) < -0.22 and abs(live_impulse) >= 0.28 and abs(raw_ens_dir) >= 0.25
-        ):
-            conviction -= 0.14
-            if "LOW_CONFIDENCE" not in reason_codes:
-                reason_codes.append("LOW_CONFIDENCE")
+        elif (live_impulse * direction) < -0.35 and abs(raw_ens_dir) < 0.55:
+            conviction -= 0.10
 
         min_conf = 0.18 if extreme_stress else 0.24
         signal_confidence = _clip(conviction, min_conf, 0.94)
-        if self.gbdt_barrier_diff is not None and (not models_agree or abs(combined_dir) < 0.42):
+        if self.gbdt_barrier_diff is not None and (not models_agree or abs(combined_dir) < 0.36):
             signal_confidence = min(signal_confidence, 0.49)
-        if (live_impulse * direction) < -0.22 or (
-            (raw_ens_dir * live_impulse) < -0.22 and abs(live_impulse) >= 0.28 and abs(raw_ens_dir) >= 0.25
-        ):
-            signal_confidence = min(signal_confidence, 0.46)
         if "HTF_COUNTER_TREND" in reason_codes and "ORDER_FLOW_DIVERGENCE" in reason_codes:
             signal_confidence = min(signal_confidence, 0.45)
 
         if self.gbdt_barrier_diff is not None:
             triple_confirmed = "TRIPLE_CONFLUENCE_CONFIRMED" in reason_codes
             exhausted = "MEAN_REVERSION_EXHAUSTION" in reason_codes
+            # Gerçekçi 0.485 temel olasılık: düşük kaliteli / choppy sinyallerde barrierEvR < 0.02 kapısını etkinleştirir
             win_prob = _clip(
-                0.54
-                + 0.08 * _clip((abs(combined_dir) - 0.30) / 1.20, 0.0, 1.0)
-                + (0.04 if models_agree else -0.04)
+                0.485
+                + 0.11 * _clip((abs(combined_dir) - 0.30) / 1.10, -0.35, 1.0)
+                + (0.045 if models_agree else -0.055)
                 + (0.03 if htf_agrees else 0.0)
                 + (0.03 if flow_confirms else 0.0)
-                + (0.04 if triple_confirmed else 0.0)
-                - (0.06 if is_choppy else 0.0)
-                - (0.07 if exhausted else 0.0),
-                0.42,
-                0.76,
+                + (0.035 if triple_confirmed else 0.0)
+                - (0.075 if is_choppy else 0.0)
+                - (0.08 if exhausted else 0.0)
+                - (0.06 if spread_bps > 12.0 else 0.0),
+                0.34,
+                0.72,
             )
-            p_long = win_prob if direction > 0 else _clip(1.0 - win_prob - 0.08, 0.24, 0.60)
-            p_short = win_prob if direction < 0 else _clip(1.0 - win_prob - 0.08, 0.24, 0.60)
+            p_long = win_prob if direction > 0 else _clip(1.0 - win_prob - 0.08, 0.22, 0.62)
+            p_short = win_prob if direction < 0 else _clip(1.0 - win_prob - 0.08, 0.22, 0.62)
             selected_ev = win_prob * self.tp_r_multiple - (1.0 - win_prob) - self.fee_r_cost
 
             if signal_confidence < 0.22 or extreme_stress:
                 predicted_log_return = direction * min(abs(blended_ret) * 0.20, dyn_vol * 0.10)
                 if "LOW_CONFIDENCE" not in reason_codes:
                     reason_codes.append("LOW_CONFIDENCE")
-            elif signal_confidence < 0.52 or is_choppy:
-                # Below selective LOW/MEDIUM gate: calibrated moderate edge so HIGH risk remains responsive without inflating MAE
-                chop_scale = 0.24 if is_choppy else (0.24 + 0.14 * _clip((signal_confidence - 0.22) / 0.30, 0.0, 1.0))
-                predicted_mag = _clip(max(abs(blended_ret) * 0.35, dyn_vol * chop_scale), dyn_vol * 0.22, dyn_vol * 0.45)
+            elif signal_confidence < 0.52 or is_choppy or selected_ev < 0.02:
+                chop_scale = 0.22 if is_choppy else (0.20 + 0.14 * _clip((signal_confidence - 0.22) / 0.30, 0.0, 1.0))
+                raw_align = abs(blended_ret) if (blended_ret * direction) > 0 else dyn_vol * chop_scale
+                predicted_mag = _clip(0.5 * raw_align + 0.5 * dyn_vol * chop_scale, dyn_vol * 0.18, dyn_vol * 0.45)
                 predicted_log_return = direction * predicted_mag
                 if signal_confidence < 0.50 and "LOW_CONFIDENCE" not in reason_codes:
                     reason_codes.append("LOW_CONFIDENCE")
             else:
                 strength = _clip((signal_confidence - 0.50) / 0.35, 0.0, 1.0)
-                edge_mult = 0.36 + 0.56 * strength + (0.08 if htf_agrees else 0.0) + (0.06 if flow_confirms else 0.0)
-                raw_anchor = abs(raw_gbdt_z * dyn_vol * 0.50) if (raw_gbdt_z * direction) > 0 else 0.0
-                predicted_mag = _clip(dyn_vol * edge_mult, max(raw_anchor, dyn_vol * 0.38), dyn_vol * 1.45)
+                edge_mult = 0.34 + 0.55 * strength + (0.08 if htf_agrees else 0.0) + (0.06 if flow_confirms else 0.0)
+                raw_anchor = abs(blended_ret) if (blended_ret * direction) > 0 else 0.0
+                predicted_mag = _clip(
+                    0.40 * raw_anchor + 0.60 * dyn_vol * edge_mult if raw_anchor > 0 else dyn_vol * edge_mult,
+                    dyn_vol * 0.30,
+                    dyn_vol * 1.40,
+                )
                 predicted_log_return = direction * predicted_mag
         else:
-            p_long = p_long_raw
-            p_short = p_short_raw
-            win_prob = _clip(p_long if direction > 0 else p_short, 0.30, 0.78)
-            selected_ev = ev_long if direction > 0 else ev_short
+            triple_confirmed = "TRIPLE_CONFLUENCE_CONFIRMED" in reason_codes
+            exhausted = "MEAN_REVERSION_EXHAUSTION" in reason_codes
+            raw_win = p_long_raw if direction > 0 else p_short_raw
+            win_adj = (
+                (0.015 if htf_agrees else -0.025)
+                + (0.02 if flow_confirms else 0.0)
+                + (0.02 if triple_confirmed else 0.0)
+                - (0.055 if is_choppy else 0.0)
+                - (0.065 if exhausted else 0.0)
+                - (0.05 if spread_bps > 12.0 else 0.0)
+            )
+            win_prob = _clip(raw_win + win_adj, 0.25, 0.80)
+            p_long = win_prob if direction > 0 else _clip(p_long_raw, 0.20, 0.78)
+            p_short = win_prob if direction < 0 else _clip(p_short_raw, 0.20, 0.78)
+            selected_ev = win_prob * self.tp_r_multiple - (1.0 - win_prob) - self.fee_r_cost
+
+            if not models_agree and abs(combined_dir) < 0.40:
+                signal_confidence = min(signal_confidence, 0.51)
+
             if signal_confidence < 0.22 or extreme_stress:
                 predicted_log_return = direction * min(abs(blended_ret) * 0.25, dyn_vol * 0.14)
                 if "LOW_CONFIDENCE" not in reason_codes:
                     reason_codes.append("LOW_CONFIDENCE")
-            else:
-                if selected_ev < 0.0 and "LOW_CONFIDENCE" not in reason_codes and signal_confidence < 0.52:
+            elif signal_confidence < 0.52 or is_choppy or selected_ev < 0.02:
+                chop_scale = 0.26 if is_choppy else (0.24 + 0.14 * _clip((signal_confidence - 0.22) / 0.30, 0.0, 1.0))
+                raw_align = abs(blended_ret) if (blended_ret * direction) > 0 else dyn_vol * chop_scale
+                predicted_mag = _clip(0.45 * raw_align + 0.55 * dyn_vol * chop_scale, dyn_vol * 0.24, dyn_vol * 0.48)
+                predicted_log_return = direction * predicted_mag
+                if (signal_confidence < 0.52 or selected_ev < 0.0) and "LOW_CONFIDENCE" not in reason_codes:
                     reason_codes.append("LOW_CONFIDENCE")
-                prob_sep = _clip(abs(p_long - p_short) / 0.12, 0.0, 1.2)
-                edge_gain = 0.36 + 0.95 * _clip((signal_confidence - 0.22) / 0.70, 0.0, 1.0) + 0.18 * prob_sep
-                if is_choppy:
-                    edge_gain *= 0.80
+            else:
+                prob_sep = _clip(abs(p_long - p_short) / 0.10, 0.0, 1.2)
+                edge_gain = 0.40 + 0.75 * _clip((signal_confidence - 0.48) / 0.42, 0.0, 1.0) + 0.16 * prob_sep
                 if htf_agrees:
-                    edge_gain *= 1.10
+                    edge_gain += 0.08
                 if flow_confirms:
-                    edge_gain *= 1.08
-                min_floor = dyn_vol * (0.40 if is_choppy else 0.48)
+                    edge_gain += 0.06
                 raw_anchor = abs(blended_ret) if (blended_ret * direction) > 0 else 0.0
-                predicted_mag = _clip(dyn_vol * edge_gain, max(raw_anchor * 0.85, min_floor), dyn_vol * 2.4)
+                predicted_mag = _clip(
+                    0.35 * raw_anchor + 0.65 * dyn_vol * edge_gain if raw_anchor > 0 else dyn_vol * edge_gain,
+                    dyn_vol * 0.36,
+                    dyn_vol * 1.85,
+                )
                 predicted_log_return = direction * predicted_mag
 
         if not math.isfinite(predicted_log_return) or not math.isfinite(dyn_vol):

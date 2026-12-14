@@ -76,10 +76,14 @@ public final class AdaptiveNumericPolicy {
         double signalConfidence = extractDouble(summary, "signalConfidence", 0.55);
         double efficiencyRatio = extractDouble(summary, "efficiencyRatio", 0.25);
         double volRegimeRatio = extractDouble(summary, "volRegimeRatio", 1.0);
+        double spreadBps = extractDouble(summary, "spreadBps", 0.0);
         String regime = extractString(summary, "regime", "MEAN_REVERSION");
 
         if (reasons.contains("VOLATILITY_REGIME_UNSAFE") || "HIGH_VOL_STRESS".equals(regime)) {
             return new NumericPolicy.Outcome("WAIT", null, null, null, "VOLATILITY_REGIME_UNSAFE");
+        }
+        if (spreadBps > 12.0 && (!"HIGH".equals(riskLevel) || spreadBps > 20.0)) {
+            return new NumericPolicy.Outcome("WAIT", null, null, null, "WIDE_SPREAD_WAIT");
         }
         boolean isV4 = reasons.contains("QUANT_MODEL_V4");
         if (reasons.contains("CHOPPY_REGIME") && (isV4 || !"HIGH".equals(riskLevel))) {
@@ -93,22 +97,23 @@ public final class AdaptiveNumericPolicy {
                          : (!"HIGH".equals(riskLevel) || signalConfidence < 0.58))) {
             return new NumericPolicy.Outcome("WAIT", null, null, null, "EXHAUSTION_REVERSAL_RISK");
         }
+        int h = prediction.horizonSeconds();
         if (reasons.contains("HTF_COUNTER_TREND") && reasons.contains("ORDER_FLOW_DIVERGENCE")) {
             return new NumericPolicy.Outcome("WAIT", null, null, null, "COUNTER_TREND_FLOW_CONFLICT");
         }
-        if (isV4 && reasons.contains("HTF_COUNTER_TREND")
+        if (isV4 && h > 60 && reasons.contains("HTF_COUNTER_TREND")
                 && !(reasons.contains("TRIPLE_CONFLUENCE_CONFIRMED") && signalConfidence >= 0.66)) {
             return new NumericPolicy.Outcome("WAIT", null, null, null, "HTF_COUNTER_TREND_WAIT");
         }
-        if (reasons.contains("HTF_COUNTER_TREND") && !"HIGH".equals(riskLevel) && signalConfidence < 0.65) {
+        if (reasons.contains("HTF_COUNTER_TREND") && h > 60 && !"HIGH".equals(riskLevel) && signalConfidence < 0.65) {
             return new NumericPolicy.Outcome("WAIT", null, null, null, "HTF_COUNTER_TREND_WAIT");
         }
 
         double minConfidence = isV4
                 ? switch (riskLevel) {
-                    case "LOW" -> 0.64;
-                    case "HIGH" -> 0.56;
-                    default -> 0.60;
+                    case "LOW" -> h <= 60 ? 0.63 : 0.64;
+                    case "HIGH" -> h <= 60 ? 0.55 : 0.56;
+                    default -> h <= 60 ? 0.58 : 0.60;
                 }
                 : switch (riskLevel) {
                     case "LOW" -> 0.58;
@@ -128,12 +133,11 @@ public final class AdaptiveNumericPolicy {
         double predLogRet = prediction.predictedLogReturn();
         double absExpectedReturn = Math.abs(Math.expm1(predLogRet));
         double cost = Math.max(0.0, estimatedRoundTripCost);
-        int h = prediction.horizonSeconds();
         double minMove = isV4
                 ? switch (riskLevel) {
-                    case "LOW" -> Math.max(cost * 3.20, h <= 60 ? 0.0028 : (h <= 900 ? 0.0038 : 0.0050));
-                    case "HIGH" -> Math.max(cost * 2.10, h <= 60 ? 0.0018 : (h <= 900 ? 0.0024 : 0.0032));
-                    default -> Math.max(cost * 2.60, h <= 60 ? 0.0022 : (h <= 900 ? 0.0030 : 0.0040));
+                    case "LOW" -> h <= 60 ? Math.max(cost * 1.05, 0.00125) : Math.max(cost * 3.40, h <= 900 ? 0.0038 : 0.0050);
+                    case "HIGH" -> h <= 60 ? Math.max(cost * 0.45, 0.00055) : Math.max(cost * 2.20, h <= 900 ? 0.0024 : 0.0032);
+                    default -> h <= 60 ? Math.max(cost * 0.65, 0.00080) : Math.max(cost * 2.75, h <= 900 ? 0.0030 : 0.0040);
                 }
                 : switch (riskLevel) {
                     case "LOW" -> Math.max(cost * 2.10, h <= 60 ? 0.0009 : (h <= 900 ? 0.0014 : 0.0018));
@@ -202,7 +206,7 @@ public final class AdaptiveNumericPolicy {
         double effVolFrac = Math.max(atrFrac, Math.min(modelVol * 0.65, 0.10));
 
         double horizonMinSlPct = isV4
-                ? (h <= 60 ? 0.0032
+                ? (h <= 60 ? 0.0036
                 : (h <= 900 ? 0.0048
                 : (h <= 3600 ? 0.0072
                 : (h <= 86400 ? 0.0125 : 0.0220))))
@@ -213,9 +217,9 @@ public final class AdaptiveNumericPolicy {
 
         double slMult = isV4
                 ? switch (riskLevel) {
-                    case "LOW" -> 1.55;
-                    case "HIGH" -> 1.85;
-                    default -> 1.70;
+                    case "LOW" -> 1.90;
+                    case "HIGH" -> 1.75;
+                    default -> 1.80;
                 }
                 : switch (riskLevel) {
                     case "LOW" -> 2.00;
@@ -229,17 +233,17 @@ public final class AdaptiveNumericPolicy {
 
         double tpDistPct;
         if (isV4) {
-            // Pozitif beklenti: komisyon maliyetini rahatca asan minimum TP + TP > SL (R:R >= 1.45..2.25)
+            // Pozitif beklenti: komisyon maliyetini en az 4x asan minimum TP + TP > SL (R:R >= 1.55..2.30)
             double minNetTp = Math.max(
-                    cost * 3.80,
-                    h <= 60 ? 0.0042 : (h <= 900 ? 0.0056 : (h <= 3600 ? 0.0090 : (h <= 86400 ? 0.0170 : 0.0320)))
+                    cost * 4.00,
+                    h <= 60 ? 0.0046 : (h <= 900 ? 0.0060 : (h <= 3600 ? 0.0095 : (h <= 86400 ? 0.0175 : 0.0320)))
             );
             double baseRr = switch (riskLevel) {
                 case "LOW" -> 1.65;
-                case "HIGH" -> 1.80;
-                default -> 1.70;
+                case "HIGH" -> 1.85;
+                default -> 1.72;
             };
-            double rrBoost = 0.22 * clamp((signalConfidence - 0.56) / 0.34, 0.0, 1.0)
+            double rrBoost = 0.24 * clamp((signalConfidence - 0.56) / 0.34, 0.0, 1.0)
                     + 0.14 * clamp(efficiencyRatio, 0.0, 1.0);
             if (reasons.contains("TRIPLE_CONFLUENCE_CONFIRMED") || reasons.contains("HTF_TREND_CONFIRMED")) {
                 rrBoost += 0.15;
@@ -247,7 +251,7 @@ public final class AdaptiveNumericPolicy {
             if (reasons.contains("MEAN_REVERSION_EXHAUSTION")) {
                 rrBoost -= 0.15;
             }
-            double rrRatio = clamp(baseRr + rrBoost, 1.45, 2.25);
+            double rrRatio = clamp(baseRr + rrBoost, 1.50, 2.30);
             double targetByRr = stopDistPct * rrRatio;
             tpDistPct = clamp(Math.max(targetByRr, minNetTp), minNetTp, 0.22);
         } else {

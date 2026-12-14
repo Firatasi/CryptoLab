@@ -30,8 +30,8 @@ public class ReportingAccountController {
             @AuthenticationPrincipal Jwt jwt,
             @RequestParam(required = false) UUID sessionId) {
         UUID subject = UUID.fromString(jwt.getSubject());
-        syncService.syncIfAvailable(jwt.getTokenValue(), subject, sessionId);
-        return repository.querySummary(subject, sessionId);
+        boolean synced = syncService.syncIfAvailable(jwt.getTokenValue(), subject, sessionId);
+        return repository.querySummary(subject, sessionId, synced);
     }
 
     @GetMapping("/trade-history")
@@ -41,8 +41,8 @@ public class ReportingAccountController {
             @RequestParam(required = false) String cursor,
             @RequestParam(defaultValue = "20") int limit) {
         UUID subject = UUID.fromString(jwt.getSubject());
-        syncService.syncIfAvailable(jwt.getTokenValue(), subject, sessionId);
-        return repository.queryTradeHistory(subject, sessionId, cursor, limit);
+        boolean synced = syncService.syncIfAvailable(jwt.getTokenValue(), subject, sessionId);
+        return repository.queryTradeHistory(subject, sessionId, cursor, limit, synced);
     }
 }
 

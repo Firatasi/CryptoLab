@@ -146,7 +146,7 @@ export EUREKA_SERVER_RESPONSE_CACHE_UPDATE_INTERVAL_MS="3000"
 export EUREKA_CLIENT_REGISTRY_FETCH_INTERVAL_SECONDS="5"
 export EUREKA_INSTANCE_LEASE_RENEWAL_INTERVAL_IN_SECONDS="10"
 
-COMMON_JVM_OPTS="-XX:+UseG1GC -XX:+ExitOnOutOfMemoryError -Djava.security.egd=file:/dev/./urandom -Dserver.error.include-stacktrace=never"
+COMMON_JVM_OPTS="-XX:+UseG1GC -XX:+ExitOnOutOfMemoryError -Djava.net.preferIPv4Stack=true -Djava.security.egd=file:/dev/./urandom -Dserver.error.include-stacktrace=never"
 
 PIDS=()
 NGINX_PID=""

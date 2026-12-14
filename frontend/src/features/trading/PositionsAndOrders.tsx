@@ -1,11 +1,12 @@
 import React, { useMemo, useState } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { AlertTriangle, Edit3, XCircle } from 'lucide-react';
-import type { OpenOrderView, PositionView } from '@/shared/contracts/types';
+import type { ClosedTradeItem, CommandStatusView, OpenOrderView, PositionView } from '@/shared/contracts/types';
 import { isApiError } from '@/shared/api/apiErrors';
 import { createIdempotencyKey } from '@/shared/api/idempotency';
 import { queryKeys } from '@/shared/api/queryKeys';
 import {
+  compareDecimalStrings,
   parseOptionalPositiveDecimalInput,
   parsePositiveDecimalInput,
 } from '@/shared/formatting/decimalParser';
@@ -48,14 +49,16 @@ export function PositionsTable({
   sessionId,
   positions,
   timezone = 'Europe/Istanbul',
+  onCloseSettled,
 }: {
   sessionId: string;
   positions: PositionView[];
   timezone?: TimezonePreference;
+  onCloseSettled?: (cmd: CommandStatusView) => void;
 }) {
   const queryClient = useQueryClient();
-  const [closingTarget, setClosingTarget] = useState<PositionView | null>(null);
-  const [bracketTarget, setBracketTarget] = useState<PositionView | null>(null);
+  const [closingTargetSnap, setClosingTargetSnap] = useState<PositionView | null>(null);
+  const [bracketTargetSnap, setBracketTargetSnap] = useState<PositionView | null>(null);
   const [closeMode, setCloseMode] = useState<'FULL' | 'PARTIAL'>('FULL');
   const [partialQty, setPartialQty] = useState('');
   const [slInput, setSlInput] = useState('');
@@ -65,11 +68,29 @@ export function PositionsTable({
   const [modalValidation, setModalValidation] = useState<string | null>(null);
   const [requestedIds, setRequestedIds] = useState<Record<string, boolean>>({});
 
+  const closingTarget = useMemo(
+    () =>
+      closingTargetSnap
+        ? positions.find((p) => p.positionId === closingTargetSnap.positionId) ?? closingTargetSnap
+        : null,
+    [closingTargetSnap, positions],
+  );
+  const bracketTarget = useMemo(
+    () =>
+      bracketTargetSnap
+        ? positions.find((p) => p.positionId === bracketTargetSnap.positionId) ?? bracketTargetSnap
+        : null,
+    [bracketTargetSnap, positions],
+  );
+
   const invalidateSessionViews = () => {
     void queryClient.invalidateQueries({ queryKey: queryKeys.trading.positions(sessionId) });
     void queryClient.invalidateQueries({ queryKey: queryKeys.trading.openOrders(sessionId) });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.trading.closedTrades(sessionId) });
     void queryClient.invalidateQueries({ queryKey: queryKeys.sessions.detail(sessionId) });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.sessions.all });
     void queryClient.invalidateQueries({ queryKey: queryKeys.account.summary(sessionId) });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.account.tradesRoot });
   };
 
   const closeMutation = useMutation({
@@ -86,11 +107,42 @@ export function PositionsTable({
         },
         createIdempotencyKey()
       ),
-    onSuccess: (_, vars) => {
-      // 202 ACCEPTED: Pozisyonu listeden silmiyoruz; closeRequested olarak işaretleyip sunucu teyidini bekliyoruz!
-      setRequestedIds((prev) => ({ ...prev, [vars.positionId]: true }));
-      setClosingTarget(null);
+    onSuccess: (resp, vars) => {
+      const isPartialReq = Boolean(vars.closeQuantity);
+      if (!isPartialReq) {
+        setRequestedIds((prev) => ({ ...prev, [vars.positionId]: true }));
+      }
+      setClosingTargetSnap(null);
       invalidateSessionViews();
+      if (resp?.commandId) {
+        void tradingApi
+          .getCommandStatus(resp.commandId)
+          .then((cmd) => {
+            const isTerminalFailure =
+              cmd.status === 'REJECTED' || cmd.status === 'CANCELLED' || cmd.status === 'EXPIRED';
+            if (isTerminalFailure || cmd.partial) {
+              setRequestedIds((prev) => {
+                if (!prev[vars.positionId]) return prev;
+                const next = { ...prev };
+                delete next[vars.positionId];
+                return next;
+              });
+            }
+            if (cmd.status === 'FILLED') {
+              invalidateSessionViews();
+              onCloseSettled?.(cmd);
+            }
+          })
+          .catch(() => {
+            // Komut sorgusu ağ/geçici hata verirse kilit durumunu bırakma
+            setRequestedIds((prev) => {
+              if (!prev[vars.positionId]) return prev;
+              const next = { ...prev };
+              delete next[vars.positionId];
+              return next;
+            });
+          });
+      }
     },
     onError: (err) => {
       if (isApiError(err) && err.code === 'VERSION_CONFLICT') {
@@ -116,7 +168,7 @@ export function PositionsTable({
         createIdempotencyKey()
       ),
     onSuccess: () => {
-      setBracketTarget(null);
+      setBracketTargetSnap(null);
       invalidateSessionViews();
     },
     onError: (err) => {
@@ -127,7 +179,7 @@ export function PositionsTable({
   });
 
   const handleOpenCloseModal = (pos: PositionView) => {
-    setClosingTarget(pos);
+    setClosingTargetSnap(pos);
     setCloseMode('FULL');
     setPartialQty('');
     setModalValidation(null);
@@ -135,7 +187,7 @@ export function PositionsTable({
   };
 
   const handleOpenBracketModal = (pos: PositionView) => {
-    setBracketTarget(pos);
+    setBracketTargetSnap(pos);
     setSlInput(pos.stopLoss ?? '');
     setTpInput(pos.takeProfit ?? '');
     setModalSlMode('PRICE');
@@ -343,7 +395,13 @@ export function PositionsTable({
         setModalValidation(`Kapatılacak miktar: ${parsed.message}`);
         return;
       }
-      closeQuantity = parsed.normalized;
+      if (compareDecimalStrings(parsed.normalized, closingTarget.quantity) > 0) {
+        setModalValidation(`Kapatılacak miktar açık pozisyon miktarından (${closingTarget.quantity}) büyük olamaz.`);
+        return;
+      }
+      closeQuantity = compareDecimalStrings(parsed.normalized, closingTarget.quantity) === 0
+        ? null
+        : parsed.normalized;
     }
 
     setModalValidation(null);
@@ -475,7 +533,7 @@ export function PositionsTable({
                     </div>
                     {pos.deadlineAt && (
                       <div className="text-[10px] text-[#737373]">
-                        {formatTimestamp(pos.deadlineAt, timezone)}
+                        Vade: {formatTimestamp(pos.deadlineAt, timezone)}
                       </div>
                     )}
                   </td>
@@ -513,12 +571,12 @@ export function PositionsTable({
       {/* Tam / Kısmi Pozisyon Kapatma Modalı */}
       <Modal
         open={Boolean(closingTarget)}
-        onClose={() => setClosingTarget(null)}
+        onClose={() => setClosingTargetSnap(null)}
         title={`Pozisyon Kapat · ${closingTarget?.symbol ?? ''} ${closingTarget ? `(${closingTarget.side})` : ''}`}
         description="Güncel pozisyon sürümü doğrulanarak kapatılır. İşlem onaylanana kadar pozisyon tabloda görüntülenmeye devam eder."
         footer={
           <>
-            <Button variant="secondary" onClick={() => setClosingTarget(null)}>
+            <Button variant="secondary" onClick={() => setClosingTargetSnap(null)}>
               Vazgeç
             </Button>
             <Button
@@ -593,12 +651,12 @@ export function PositionsTable({
       {/* SL / TP Bracket Düzenleme Modalı */}
       <Modal
         open={Boolean(bracketTarget)}
-        onClose={() => setBracketTarget(null)}
+        onClose={() => setBracketTargetSnap(null)}
         title={`SL / TP Bracket Düzenle · ${bracketTarget?.symbol ?? ''} ${bracketTarget ? `(${bracketTarget.side})` : ''}`}
         description="Güncel pozisyon sürümü doğrulanarak zarar durdur ve kâr al seviyeleri güncellenir."
         footer={
           <>
-            <Button variant="secondary" onClick={() => setBracketTarget(null)}>
+            <Button variant="secondary" onClick={() => setBracketTargetSnap(null)}>
               Vazgeç
             </Button>
             <Button
@@ -908,6 +966,131 @@ export function OpenOrdersTable({
           </tbody>
         </table>
       </div>
+    </div>
+  );
+}
+
+export function formatHorizonDurationLabel(horizonSeconds?: number | null): string | null {
+  if (!horizonSeconds || horizonSeconds <= 0) return null;
+  if (horizonSeconds === 60) return '1dk';
+  if (horizonSeconds === 900) return '15dk';
+  if (horizonSeconds === 3600) return '1s';
+  if (horizonSeconds === 14400) return '4s';
+  if (horizonSeconds === 86400) return '1G';
+  if (horizonSeconds === 604800) return '1H';
+  if (horizonSeconds < 3600) return `${Math.round(horizonSeconds / 60)}dk`;
+  if (horizonSeconds < 86400) return `${Math.round(horizonSeconds / 3600)}s`;
+  return `${Math.round(horizonSeconds / 86400)}G`;
+}
+
+export function formatExitReasonLabel(exitReason?: string | null, earlyClosed?: boolean): string {
+  if (earlyClosed) return 'Erken Kapanış';
+  switch (exitReason) {
+    case 'MANUAL_CLOSE':
+      return 'Manuel Kapanış';
+    case 'PARTIAL_CLOSE':
+      return 'Kısmi Kapanış';
+    case 'CLOSE_ALL':
+      return 'Toplu Kapanış';
+    case 'TAKE_PROFIT':
+      return 'Kâr Al (TP)';
+    case 'DEADLINE_TAKE_PROFIT':
+      return 'Vade Kâr Kilidi';
+    case 'STOP_LOSS':
+      return 'Zarar Durdur (SL)';
+    case 'LIQUIDATED':
+      return 'Likidasyon';
+    default:
+      return exitReason || 'Kapandı';
+  }
+}
+
+export function ClosedTradesTable({
+  trades,
+  currency = 'USDT',
+  timezone = 'Europe/Istanbul',
+}: {
+  trades: ClosedTradeItem[];
+  currency?: string;
+  timezone?: TimezonePreference;
+}) {
+  if (trades.length === 0) {
+    return (
+      <EmptyState
+        title="Henüz kapanmış işlem yok"
+        description="Tam veya kısmi olarak kapattığınız pozisyonlar gerçekleşen brüt/net kâr-zarar ve komisyon detayıyla anında burada listelenir."
+      />
+    );
+  }
+
+  return (
+    <div className="overflow-x-auto">
+      <table className="w-full text-left text-xs">
+        <thead>
+          <tr className="border-b border-[#e5e5e5] text-[11px] font-medium text-[#737373]">
+            <th className="px-2.5 py-2">Kapanış Zamanı</th>
+            <th className="px-2.5 py-2">Sözleşme</th>
+            <th className="px-2.5 py-2 text-right">Miktar</th>
+            <th className="px-2.5 py-2 text-right">Giriş / Çıkış</th>
+            <th className="px-2.5 py-2">Kapanış Nedeni</th>
+            <th className="px-2.5 py-2 text-right">Brüt PnL</th>
+            <th className="px-2.5 py-2 text-right">Ücret</th>
+            <th className="px-2.5 py-2 text-right">Net PnL</th>
+          </tr>
+        </thead>
+        <tbody className="divide-y divide-[#e5e5e5] font-mono tabular-nums">
+          {trades.map((trade) => {
+            const horizonLabel = formatHorizonDurationLabel(trade.horizonSeconds);
+            const reasonLabel = formatExitReasonLabel(trade.exitReason, trade.earlyClosed);
+            const isLiquidated = trade.status === 'LIQUIDATED';
+            const isPartial = trade.status === 'PARTIAL_CLOSED';
+            return (
+              <tr key={trade.id} className="hover:bg-[#f5f5f5]">
+                <td className="px-2.5 py-2 text-[11px] text-[#525252]">
+                  <div>{formatTimestamp(trade.closedAt ?? trade.openedAt, timezone)}</div>
+                  <div className="text-[10px] text-[#737373]">
+                    Açılış: {formatTimestamp(trade.openedAt, timezone)}
+                  </div>
+                </td>
+                <td className="px-2.5 py-2">
+                  <div className="flex items-center gap-1.5">
+                    <span className="font-bold text-[#0a0a0a]">{trade.symbol}</span>
+                    <SideBadge side={trade.side} />
+                  </div>
+                </td>
+                <td className="px-2.5 py-2 text-right text-[#0a0a0a]">
+                  {formatQuantity(trade.quantity)}
+                </td>
+                <td className="px-2.5 py-2 text-right">
+                  <div className="text-[#0a0a0a]">{formatPrice(trade.entryPrice)}</div>
+                  <div className="text-[11px] font-semibold text-[#525252]">
+                    {trade.closePrice ? formatPrice(trade.closePrice) : '—'}
+                  </div>
+                </td>
+                <td className="px-2.5 py-2 font-sans">
+                  <div className="flex flex-wrap items-center gap-1">
+                    <Badge tone={isLiquidated ? 'danger' : isPartial ? 'wait' : 'neutral'}>
+                      {reasonLabel}
+                    </Badge>
+                    {horizonLabel && (
+                      <span className="text-[10px] text-[#737373]">Vade: {horizonLabel}</span>
+                    )}
+                  </div>
+                </td>
+                <td className={`px-2.5 py-2 text-right ${pnlToneClass(trade.realizedPnl)}`}>
+                  {formatSignedMoney(trade.realizedPnl, currency)}
+                </td>
+                <td className="px-2.5 py-2 text-right text-[#525252]">
+                  −{formatMoney(trade.totalFees, currency)}
+                </td>
+                <td className={`px-2.5 py-2 text-right font-semibold ${pnlToneClass(trade.netRealizedPnl)}`}>
+                  {formatSignedMoney(trade.netRealizedPnl, currency)}
+                </td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
     </div>
   );
 }

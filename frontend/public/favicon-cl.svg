@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="cl-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1d150e" />
+      <stop offset="100%" stop-color="#0a0a0a" />
+    </linearGradient>
+    <linearGradient id="cl-bronze" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#e3c396" />
+      <stop offset="100%" stop-color="#a67c52" />
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="url(#cl-bg)" />
+  <rect x="2" y="2" width="60" height="60" rx="14" stroke="#c7a57a" stroke-opacity="0.78" stroke-width="2.5" />
+  <path
+    d="M27.5 30.5C25.8 27.8 23.5 26.5 20.8 26.5C16 26.5 12.8 30.5 12.8 36.25C12.8 42 16 46 20.8 46C23.5 46 25.8 44.7 27.5 42"
+    stroke="#fff3df"
+    stroke-width="5.6"
+    stroke-linecap="round"
+  />
+  <path
+    d="M36.5 17V46H50"
+    stroke="url(#cl-bronze)"
+    stroke-width="5.8"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+  <circle cx="49" cy="18" r="2.7" fill="#e3c396" />
+</svg>
