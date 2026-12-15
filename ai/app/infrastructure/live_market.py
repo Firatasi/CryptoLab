@@ -138,7 +138,45 @@ class LiveMarketDatasetReader:
                 closed_candles.append(c)
         # Train–serve uyumu: kapalı mum sayısı yeterliyse yarım/açık mumu hariç tut
         # (aksi halde hacim/aralık özellikleri muma yeni girildiğinde yapay sapma üretir).
-        return closed_candles if len(closed_candles) >= 60 else fallback_all
+        min_closed = min(60, max(10, limit // 2))
+        return closed_candles if len(closed_candles) >= min_closed else fallback_all
+
+    def _compute_closed_1m_tape_guard(
+        self,
+        bars_1m: list[Candle],
+        primary_5m_bars: list[Candle],
+    ) -> tuple[float, float, str | None]:
+        """Deterministic intra-minute closed-1m shock & flow check against 5m ATR."""
+        if len(bars_1m) < 15 or len(primary_5m_bars) < 16:
+            return 0.0, 0.0, None
+        recent_5m = primary_5m_bars[-15:]
+        trs = []
+        for idx in range(1, len(recent_5m)):
+            hi = float(recent_5m[idx].high)
+            lo = float(recent_5m[idx].low)
+            pc = float(recent_5m[idx - 1].close)
+            trs.append(max(hi - lo, abs(hi - pc), abs(lo - pc)))
+        last_close_5m = float(recent_5m[-1].close)
+        atr_pct_5m = max((sum(trs) / len(trs)) / max(last_close_5m, 1e-9), 0.0015)
+
+        tail = bars_1m[-3:]
+        base_px = float(bars_1m[-4].close) if len(bars_1m) >= 4 else float(tail[0].open)
+        cur_px = float(tail[-1].close)
+        if base_px <= 0 or cur_px <= 0:
+            return 0.0, 0.0, None
+        import math as _math
+        shock_z = max(-4.0, min(4.0, _math.log(cur_px / base_px) / atr_pct_5m))
+        imbals: list[float] = []
+        for b in tail:
+            v = float(b.volume) if b.volume is not None else 0.0
+            if b.taker_buy_volume is not None and v > 1e-12:
+                imbals.append(2.0 * max(0.0, min(1.0, float(b.taker_buy_volume) / v)) - 1.0)
+            else:
+                rng = max(float(b.high) - float(b.low), cur_px * 1e-5)
+                imbals.append(((float(b.close) - float(b.low)) - (float(b.high) - float(b.close))) / rng)
+        avg_flow = sum(imbals) / len(imbals)
+        last_1m_ts = tail[-1].close_time.isoformat()
+        return shock_z, avg_flow, last_1m_ts
 
     def _fetch_quote_snapshot(self, symbol_or_id: str) -> tuple[float, float]:
         funding = 0.0
@@ -182,9 +220,27 @@ class LiveMarketDatasetReader:
             context_bars = self._fetch_candles(sym, cfg["context_interval"], instrument_id, limit=119)
         else:
             context_bars = []
+        macro_iv = cfg.get("macro_interval", cfg["context_interval"])
+        if macro_iv != cfg["context_interval"] and macro_iv != cfg["primary_interval"]:
+            macro_bars = self._fetch_candles(sym, macro_iv, instrument_id, limit=119)
+        else:
+            macro_bars = []
+
+        micro_1m_shock_z = 0.0
+        micro_1m_flow = 0.0
+        micro_1m_ts: str | None = None
+        if horizon_seconds <= 60:
+            try:
+                bars_1m = self._fetch_candles(sym, "1m", instrument_id, limit=30)
+                micro_1m_shock_z, micro_1m_flow, micro_1m_ts = self._compute_closed_1m_tape_guard(bars_1m, primary_bars)
+            except Exception:
+                pass
+
         funding_rate, spread_bps = self._fetch_quote_snapshot(sym)
         last_p = primary_bars[-1] if primary_bars else None
         last_c = context_bars[-1] if context_bars else None
+        last_m = macro_bars[-1] if macro_bars else None
+        stable_spread_bucket = round(spread_bps, 1) if spread_bps > 10.0 else 0.0
         digest_seed = json.dumps(
             {
                 "symbol": sym,
@@ -200,8 +256,11 @@ class LiveMarketDatasetReader:
                 ),
                 "contextLastCloseTime": last_c.close_time.isoformat() if last_c else None,
                 "contextLastClosePrice": str(last_c.close) if last_c else None,
-                "fundingRate": round(funding_rate, 6),
-                "spreadBps": round(spread_bps, 2),
+                "macroLastCloseTime": last_m.close_time.isoformat() if last_m else None,
+                "macroLastClosePrice": str(last_m.close) if last_m else None,
+                "micro1mCloseTime": micro_1m_ts,
+                "fundingRate": round(funding_rate, 5),
+                "spreadBucket": stable_spread_bucket,
             },
             sort_keys=True,
         ).encode("utf-8")
@@ -209,8 +268,11 @@ class LiveMarketDatasetReader:
             "symbol": sym,
             "primary_bars": primary_bars,
             "context_bars": context_bars,
+            "macro_bars": macro_bars,
             "funding_rate": funding_rate,
             "spread_bps": spread_bps,
+            "micro_1m_shock_z": micro_1m_shock_z,
+            "micro_1m_flow": micro_1m_flow,
             "content_hash": "sha256:" + sha256(digest_seed).hexdigest(),
         }
 

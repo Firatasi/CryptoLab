@@ -70,7 +70,7 @@ public class MarketController {
     private static final int MAX_SSE_STREAMS = 500;
 
     private static final long QUOTE_CACHE_TTL_MS = 200L;
-    private static final long CANDLE_CACHE_TTL_MS = 300L;
+    private static final long CANDLE_CACHE_TTL_MS = 2_000L;
     private static final long TICKERS_BASE_REFRESH_MS = 10_000L;
 
     private final PublicMarketHttp binanceHttp;
@@ -412,6 +412,9 @@ public class MarketController {
             putBoundedCache(candleCache, cacheKey, System.currentTimeMillis(), payload, MAX_CANDLE_CACHE_ENTRIES);
             return endTime != null ? payload : withLiveLastBar(symbol, payload);
         } catch (Exception primaryIgnored) {
+            if (!historicalWindow && cached != null && (nowMs - cached.timestampMs()) < 30_000L) {
+                return withLiveLastBar(symbol, cached.payload());
+            }
             try {
                 String visionPath = String.format(Locale.ROOT, "/api/v3/klines?symbol=%s&interval=%s&limit=%d%s",
                         encodedSym, safeInterval, safeLimit, rangeParams);
@@ -477,6 +480,7 @@ public class MarketController {
 
     private Map<String, Object> buildCandlesPayload(String symbol, String safeInterval, JsonNode klines) {
         List<Map<String, Object>> bars = new ArrayList<>();
+        long payloadNowMs = System.currentTimeMillis();
         if (klines.isArray()) {
             int size = klines.size();
             for (int i = 0; i < size; i++) {
@@ -494,7 +498,7 @@ public class MarketController {
                 if (k.size() > 9) {
                     bar.put("takerBuyVolume", normalizeDecimalString(k.get(9).asText()));
                 }
-                bar.put("closed", i < size - 1);
+                bar.put("closed", closeMs <= payloadNowMs);
                 bars.add(bar);
             }
         }

@@ -16,6 +16,7 @@ REASONS = {
     "STALE_CANDLES": "Mum verisi karar anına göre bayat.",
     "QUANT_MODEL_V3": "Çok zaman dilimli kantitatif tahmin modeli uygulandı.",
     "QUANT_MODEL_V4": "Çok kafalı GBDT + emir akışı kantitatif modeli uygulandı.",
+    "QUANT_MODEL_V5": "Çok zaman dilimli simetrik EV GBDT + doğrusal emir akışı ve destek/direnç modeli uygulandı.",
     "QUANT_ADAPTIVE_POLICY": "Volatilite ve komisyon maliyetine uyarlanmış risk politikası onaylandı.",
     "HTF_TREND_CONFIRMED": "Üst zaman dilimi trendi işlem yönünü destekliyor.",
     "HTF_COUNTER_TREND": "Üst zaman dilimi trendi karşı yönde; kaldıraç ihtiyatlı tutuldu.",

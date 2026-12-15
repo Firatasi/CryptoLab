@@ -293,22 +293,23 @@ export function HistoryPage() {
 
         <div className="flex flex-wrap items-center gap-2">
           {ownedSessions.length > 1 && (
-            <select
+            <SelectInput
               aria-label="Sanal cüzdan seç"
+              menuAlign="right"
               value={sessionId}
               onChange={(e) => {
                 if (e.target.value) {
                   navigate(`/history/${encodeURIComponent(e.target.value)}`);
                 }
               }}
-              className="rounded-none border border-[#d4d4d4] bg-white px-2.5 py-1.5 text-xs text-[#0a0a0a]"
+              className="h-8 w-auto min-w-[170px] px-2.5 text-xs"
             >
               {ownedSessions.map((s) => (
                 <option key={s.id} value={s.id}>
                   {s.name || 'Sanal Cüzdan'}
                 </option>
               ))}
-            </select>
+            </SelectInput>
           )}
           <Button
             size="sm"

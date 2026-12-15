@@ -145,6 +145,41 @@ export MARKET_SCHEDULING_ENABLED="false"
 export EUREKA_SERVER_RESPONSE_CACHE_UPDATE_INTERVAL_MS="3000"
 export EUREKA_CLIENT_REGISTRY_FETCH_INTERVAL_SECONDS="5"
 export EUREKA_INSTANCE_LEASE_RENEWAL_INTERVAL_IN_SECONDS="10"
+export EUREKA_CLIENT_INSTANCE_INFO_REPLICATION_INTERVAL_SECONDS="3"
+
+wait_eureka_up() {
+  local timeout="${1:-45}"
+  shift
+  local apps=("$@")
+  local deadline=$((SECONDS + timeout))
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    if curl -sf -H "Accept: application/json" http://127.0.0.1:8761/eureka/apps \
+      | python3 -c '
+import json, sys
+required = set(sys.argv[1:])
+try:
+    data = json.load(sys.stdin)
+    raw = data.get("applications", {}).get("application", [])
+    if isinstance(raw, dict):
+        raw = [raw]
+    up = set()
+    for app in raw:
+        name = app.get("name", "")
+        inst = app.get("instance", [])
+        if isinstance(inst, dict):
+            inst = [inst]
+        if any(i.get("status") == "UP" for i in inst):
+            up.add(name)
+    sys.exit(0 if required.issubset(up) else 1)
+except Exception:
+    sys.exit(1)
+' "${apps[@]}" 2>/dev/null; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
 
 COMMON_JVM_OPTS="-XX:+UseG1GC -XX:+ExitOnOutOfMemoryError -Djava.net.preferIPv4Stack=true -Djava.security.egd=file:/dev/./urandom -Dserver.error.include-stacktrace=never"
 
@@ -175,6 +210,46 @@ cleanup() {
   echo "[shutdown] CryptoLab stopped cleanly."
 }
 trap cleanup TERM INT EXIT
+
+# Start reverse proxy early with a 503 auto-refresh page so localhost connects right away
+rm -f /tmp/cryptolab.ready
+cat <<'EOF' > /tmp/boot-wait.html
+<!doctype html>
+<html lang="tr">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta http-equiv="refresh" content="2" />
+  <title>CryptoLab — Başlatılıyor</title>
+  <style>
+    body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #12100e; color: #f3ede4; font-family: system-ui, -apple-system, sans-serif; }
+    .card { max-width: 440px; padding: 28px 32px; border: 1px solid #3a2e22; border-radius: 14px; background: #1a1612; text-align: center; }
+    .badge { display: inline-block; padding: 6px 12px; border-radius: 999px; background: #2c2117; color: #e2b478; font-weight: 700; font-size: 13px; letter-spacing: .04em; }
+    h1 { margin: 16px 0 8px; font-size: 20px; }
+    p { margin: 0; color: #b8aa99; font-size: 14px; line-height: 1.5; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <span class="badge">CryptoLab</span>
+    <h1>Servisler Başlatılıyor</h1>
+    <p>Arka plan mikroservisleri ve ağ geçidi hazırlanıyor. Sistem hazır olduğunda bu sayfa otomatik olarak açılacaktır.</p>
+  </div>
+</body>
+</html>
+EOF
+nginx -t
+nginx -g 'daemon off;' > >(stdbuf -oL sed -u "s/^/[nginx] /") 2>&1 &
+NGINX_PID=$!
+PIDS+=("$NGINX_PID")
+for _ in $(seq 1 25); do
+  if curl -s -o /dev/null http://127.0.0.1:5173/; then
+    break
+  fi
+  kill -0 "$NGINX_PID" 2>/dev/null || exit 1
+  sleep 0.2
+done
+echo "[ready] nginx-boot-listener"
 
 wait_http() {
   local name="$1"
@@ -294,20 +369,40 @@ wait_http "reporting-service" "http://127.0.0.1:8085/actuator/health" "$REPORT_P
 wait_http "strategy-service" "http://127.0.0.1:8084/actuator/health" "$STRATEGY_PID" 120
 wait_http "account-service" "http://127.0.0.1:8086/actuator/health" "$ACCOUNT_PID" 120
 
-# Let Eureka registry propagate to all clients before gateway routes live traffic
-sleep 5
+# Wait until every backend service is registered UP in Eureka before starting API Gateway
+if wait_eureka_up 45 IDENTITY-SERVICE MARKET-DATA-SERVICE SIMULATION-SERVICE STRATEGY-SERVICE REPORTING-SERVICE ACCOUNT-SERVICE; then
+  echo "[ready] eureka-backend-services-up"
+else
+  echo "[WARN] Some Eureka backend services still converging; continuing..."
+fi
+sleep 2
 
 # Stage 5: API Gateway (8080)
 start_java "api-gateway" "api-gateway.jar" "-Xms128m -Xmx384m" \
   SERVER_ADDRESS="0.0.0.0"
 GATEWAY_PID="$LAST_PID"
 wait_http "api-gateway" "http://127.0.0.1:8080/actuator/health" "$GATEWAY_PID" 120
+wait_eureka_up 30 API-GATEWAY || true
+for _ in $(seq 1 20); do
+  if curl -sf http://127.0.0.1:8080/.well-known/jwks.json >/dev/null 2>&1; then
+    break
+  fi
+  sleep 1
+done
 
-# Stage 6: Frontend Web UI & Reverse Proxy (5173)
-nginx -t
-nginx -g 'daemon off;' > >(stdbuf -oL sed -u "s/^/[nginx] /") 2>&1 &
-NGINX_PID=$!
-PIDS+=("$NGINX_PID")
+# Stage 6: Mark Frontend Web UI & Reverse Proxy Ready (5173)
+if [ -n "${NGINX_PID:-}" ] && kill -0 "$NGINX_PID" 2>/dev/null; then
+  case " ${PIDS[*]-} " in
+    *" ${NGINX_PID} "*) ;;
+    *) PIDS+=("$NGINX_PID") ;;
+  esac
+else
+  nginx -t
+  nginx -g 'daemon off;' > >(stdbuf -oL sed -u "s/^/[nginx] /") 2>&1 &
+  NGINX_PID=$!
+  PIDS+=("$NGINX_PID")
+fi
+touch /tmp/cryptolab.ready
 wait_http "frontend-nginx" "http://127.0.0.1:5173/" "$NGINX_PID" 30
 
 echo "[ready] CryptoLab hazir -> Web Arayuzu: http://localhost:5173 | API Gateway: http://localhost:8080/actuator/health"

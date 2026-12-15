@@ -1,4 +1,4 @@
-"""Serving-safe multi-horizon quantitative inference model (quant-horizon-v4 + v3 compat).
+"""Serving-safe multi-horizon quantitative inference model (quant-horizon-v5 + v4/v3 compat).
 
 No scikit-learn, pickle, torch, or training imports permitted in serving.
 All GBDT regression & Triple-Barrier classification trees execute in pure Python stdlib.
@@ -14,8 +14,14 @@ from typing import Any, Sequence
 from app.features.quant import (
     QUANT_FEATURE_NAMES,
     QUANT_FEATURE_NAMES_V3,
+    QUANT_FEATURE_NAMES_V4,
     QUANT_SCHEMA_HASH,
     QUANT_SCHEMA_HASH_V3,
+    QUANT_SCHEMA_HASH_V4,
+)
+
+INVARIANT_REGIME_FEATURE_NAMES: frozenset[str] = frozenset(
+    {"efficiency_ratio_14", "vol_regime_ratio", "volume_z_20", "range_compression_z"}
 )
 
 
@@ -157,6 +163,11 @@ class QuantHorizonModel:
     tp_r_multiple: float
     fee_r_cost: float
     a: dict[str, Any]
+    mirror_signs: tuple[float, ...] = ()
+    gbdt_ev_reg: dict[str, Any] | None = None
+    gbdt_sym_win: dict[str, Any] | None = None
+    tree_blend: float = 0.50
+    min_ev_r: float = 0.02
 
     def __init__(self, raw: bytes | str | dict[str, Any], expected_hash: str | None = None) -> None:
         if isinstance(raw, dict):
@@ -175,6 +186,9 @@ class QuantHorizonModel:
             expected_names = list(QUANT_FEATURE_NAMES_V3)
             expected_schema_hash = QUANT_SCHEMA_HASH_V3
         elif fmt == "quant-horizon-v4":
+            expected_names = list(QUANT_FEATURE_NAMES_V4)
+            expected_schema_hash = QUANT_SCHEMA_HASH_V4
+        elif fmt == "quant-horizon-v5":
             expected_names = list(QUANT_FEATURE_NAMES)
             expected_schema_hash = QUANT_SCHEMA_HASH
         else:
@@ -206,6 +220,8 @@ class QuantHorizonModel:
         gbdt_barrier_diff = a.get("gbdtBarrierDiff")
         gbdt_long_win = a.get("gbdtLongWin")
         gbdt_short_win = a.get("gbdtShortWin")
+        gbdt_ev_reg = a.get("gbdtEvReg")
+        gbdt_sym_win = a.get("gbdtSymWin")
         linear_logit = a.get("linearLogit")
         if fmt == "quant-horizon-v4":
             _validate_gbdt_ensemble(gbdt_edge, expected_len)
@@ -216,6 +232,16 @@ class QuantHorizonModel:
                 _validate_gbdt_ensemble(gbdt_short_win, expected_len)
             if linear_logit is not None:
                 _validate_linear_head(linear_logit, expected_len)
+        elif fmt == "quant-horizon-v5":
+            _validate_gbdt_ensemble(gbdt_ev_reg, expected_len)
+            _validate_gbdt_ensemble(gbdt_sym_win, expected_len)
+            _validate_linear_head(linear_logit, expected_len)
+
+        raw_signs = a.get("mirrorSigns")
+        if isinstance(raw_signs, (list, tuple)) and len(raw_signs) == expected_len:
+            mirror_signs = tuple(1.0 if float(s) >= 0.0 else -1.0 for s in raw_signs)
+        else:
+            mirror_signs = tuple(1.0 if n in INVARIANT_REGIME_FEATURE_NAMES else -1.0 for n in expected_names)
 
         scales_cfg = a.get("ensembleScales") or {}
         edge_std = max(float(scales_cfg.get("edgeStd", 1.0)), 1e-4)
@@ -239,7 +265,13 @@ class QuantHorizonModel:
         sl_atr = max(float(barrier_cfg.get("slAtr", 1.5)), 1e-6)
         tp_r = _clip(tp_atr / sl_atr, 1.0, 5.0)
         fee_r = _clip(float(barrier_cfg.get("feeR", 0.08)), 0.0, 1.0)
-        blend = _clip(float(a.get("ensembleBlend", 0.80 if fmt == "quant-horizon-v4" else 0.0)), 0.0, 1.0)
+        blend = _clip(float(a.get("ensembleBlend", 0.80 if fmt in ("quant-horizon-v4", "quant-horizon-v5") else 0.0)), 0.0, 1.0)
+        tree_blend = _clip(float(a.get("treeBlend", 0.50)), 0.0, 1.0)
+        min_ev_r = _clip(
+            float(barrier_cfg.get("minEvR", 0.05 if int(a["horizonSeconds"]) <= 900 else 0.02)),
+            0.0,
+            0.50,
+        )
 
         res_std = float(a.get("residualStd", max(float(a["volatilityEstimate"]), 1e-4)))
         if not math.isfinite(res_std) or res_std <= 0:
@@ -262,12 +294,14 @@ class QuantHorizonModel:
         object.__setattr__(
             self,
             "calibration_version",
-            str(a.get("calibrationVersion", "walkforward-gbdt-triple-barrier-v4" if fmt == "quant-horizon-v4" else "walkforward-ridge-quant-v3")),
+            str(a.get("calibrationVersion", "walkforward-sym-ev-v5" if fmt == "quant-horizon-v5" else ("walkforward-gbdt-triple-barrier-v4" if fmt == "quant-horizon-v4" else "walkforward-ridge-quant-v3"))),
         )
         object.__setattr__(self, "gbdt_edge", gbdt_edge)
         object.__setattr__(self, "gbdt_barrier_diff", gbdt_barrier_diff)
         object.__setattr__(self, "gbdt_long_win", gbdt_long_win)
         object.__setattr__(self, "gbdt_short_win", gbdt_short_win)
+        object.__setattr__(self, "gbdt_ev_reg", gbdt_ev_reg)
+        object.__setattr__(self, "gbdt_sym_win", gbdt_sym_win)
         object.__setattr__(self, "logit_mean", logit_mean)
         object.__setattr__(self, "logit_scale", logit_scale)
         object.__setattr__(self, "logit_coef", logit_coef)
@@ -279,6 +313,9 @@ class QuantHorizonModel:
         object.__setattr__(self, "ensemble_blend", blend)
         object.__setattr__(self, "tp_r_multiple", tp_r)
         object.__setattr__(self, "fee_r_cost", fee_r)
+        object.__setattr__(self, "mirror_signs", mirror_signs)
+        object.__setattr__(self, "tree_blend", tree_blend)
+        object.__setattr__(self, "min_ev_r", min_ev_r)
 
     def _in_domain(self, x: Sequence[float]) -> bool:
         if len(x) != len(self.feature_names):
@@ -326,6 +363,25 @@ class QuantHorizonModel:
 
         trend_composite = 0.40 * ema_trend_z + 0.25 * ema_macro_z + 0.35 * htf_trend_z
         momentum_composite = 0.50 * macd_hist_atr + 0.30 * rsi_centered - 0.20 * _clip(bb_z - 2.0, 0.0, 2.0)
+
+        if self.format == "quant-horizon-v5" and self.gbdt_ev_reg is not None and self.gbdt_sym_win is not None:
+            return self._predict_v5_ev_ensemble(
+                x=x,
+                idx=idx,
+                raw_ridge=raw_ridge,
+                dyn_vol=dyn_vol,
+                atr_pct=atr_pct,
+                ema_trend_z=ema_trend_z,
+                rsi_centered=rsi_centered,
+                bb_z=bb_z,
+                eff_ratio=eff_ratio,
+                vol_regime=vol_regime,
+                volume_z=volume_z,
+                htf_trend_z=htf_trend_z,
+                funding_bps=funding_bps,
+                spread_bps=spread_bps,
+                summary=summary,
+            )
 
         if self.format == "quant-horizon-v4" and self.gbdt_edge is not None:
             return self._predict_v4_gbdt(
@@ -407,6 +463,240 @@ class QuantHorizonModel:
             },
         }
 
+    def _predict_v5_ev_ensemble(
+        self,
+        *,
+        x: Sequence[float],
+        idx: dict[str, int],
+        raw_ridge: float,
+        dyn_vol: float,
+        atr_pct: float,
+        ema_trend_z: float,
+        rsi_centered: float,
+        bb_z: float,
+        eff_ratio: float,
+        vol_regime: float,
+        volume_z: float,
+        htf_trend_z: float,
+        funding_bps: float,
+        spread_bps: float,
+        summary: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Pure-Python symmetric EV-ensemble (GBDT + Linear Ridge/Logit) + Multi-TF & 1m tape veto."""
+        x_opp = [xi * s for xi, s in zip(x, self.mirror_signs)]
+
+        ev_reg_long = eval_gbdt_raw(self.gbdt_ev_reg, x)
+        ev_reg_short = eval_gbdt_raw(self.gbdt_ev_reg, x_opp)
+        p_win_tree_long = eval_gbdt_prob(self.gbdt_sym_win, x)
+        p_win_tree_short = eval_gbdt_prob(self.gbdt_sym_win, x_opp)
+
+        ev_lin_long = raw_ridge
+        ev_lin_short = self.intercept + sum(
+            ((xi - mu) / sc) * wi for xi, mu, sc, wi in zip(x_opp, self.mean, self.scale, self.coef)
+        )
+        p_win_lin_long = _clip(
+            _sigmoid(_eval_linear(x, self.logit_mean, self.logit_scale, self.logit_coef, self.logit_intercept or 0.0)),
+            0.05,
+            0.95,
+        )
+        p_win_lin_short = _clip(
+            _sigmoid(_eval_linear(x_opp, self.logit_mean, self.logit_scale, self.logit_coef, self.logit_intercept or 0.0)),
+            0.05,
+            0.95,
+        )
+
+        # Calibrated symmetric expected R on Long vs Short barriers (net of horizon fee_r_cost)
+        ev_tree_long = 0.5 * ev_reg_long + 0.5 * (p_win_tree_long * self.tp_r_multiple - (1.0 - p_win_tree_long) - self.fee_r_cost)
+        ev_tree_short = 0.5 * ev_reg_short + 0.5 * (p_win_tree_short * self.tp_r_multiple - (1.0 - p_win_tree_short) - self.fee_r_cost)
+        ev_lin_side_long = 0.5 * ev_lin_long + 0.5 * (p_win_lin_long * self.tp_r_multiple - (1.0 - p_win_lin_long) - self.fee_r_cost)
+        ev_lin_side_short = 0.5 * ev_lin_short + 0.5 * (p_win_lin_short * self.tp_r_multiple - (1.0 - p_win_lin_short) - self.fee_r_cost)
+
+        tb = self.tree_blend
+        ev_long = tb * ev_tree_long + (1.0 - tb) * ev_lin_side_long
+        ev_short = tb * ev_tree_short + (1.0 - tb) * ev_lin_side_short
+        p_long = _clip(tb * p_win_tree_long + (1.0 - tb) * p_win_lin_long, 0.20, 0.85)
+        p_short = _clip(tb * p_win_tree_short + (1.0 - tb) * p_win_lin_short, 0.20, 0.85)
+
+        direction = 1.0 if ev_long >= ev_short else -1.0
+        selected_ev = ev_long if direction > 0 else ev_short
+        other_ev = ev_short if direction > 0 else ev_long
+        ev_adv = max(0.0, selected_ev - other_ev)
+        win_prob = p_long if direction > 0 else p_short
+
+        tree_diff = (ev_tree_long - ev_tree_short) * direction
+        lin_diff = (ev_lin_side_long - ev_lin_side_short) * direction
+        both_agree = (tree_diff > 0.004 and lin_diff > 0.004)
+        agree_count = (
+            (1 if tree_diff > 0.004 else 0)
+            + (1 if lin_diff > 0.004 else 0)
+            + (1 if ((p_long - p_short) * direction) > 0.005 else 0)
+        )
+
+        taker_imbal_z = x[idx["taker_imbalance_z"]]
+        cum_delta_z = x[idx["cum_delta_z"]]
+        vwap_dist_atr = x[idx["vwap_dist_atr"]]
+        sweep_score = x[idx["liquidity_sweep_score"]]
+        range_comp_z = x[idx["range_compression_z"]]
+        body_wick = x[idx["body_wick_imbalance"]]
+        macro_trend_z = x[idx["macro_trend_z"]]
+        macro_rsi_c = x[idx["macro_rsi_centered"]]
+        range_pos_48 = x[idx["range_pos_48"]]
+
+        flow_signal = (0.45 * taker_imbal_z + 0.35 * cum_delta_z + 0.50 * sweep_score) * direction
+        flow_confirms = flow_signal > 0.40
+        flow_conflicts = flow_signal < -0.95
+        genuine_squeeze_escape = (
+            1.0
+            if (range_comp_z < -0.35 and flow_confirms and (sweep_score * direction) >= 0.50)
+            else 0.0
+        )
+
+        base_conv = (
+            0.56
+            + 0.30 * _clip(selected_ev / 0.12, -0.40, 1.0)
+            + 0.08 * _clip(ev_adv / 0.04, 0.0, 1.0)
+            + (0.04 if both_agree else -0.02)
+            + 0.04 * _clip(eff_ratio, 0.0, 1.0)
+        )
+        # In quant-horizon-v5, all 27 features (including HTF, macro, VWAP, BB, wick, S/R)
+        # are already learned jointly in symmetric EV space; apply external vetoes only for true hazards.
+        htf_agrees = (direction > 0 and htf_trend_z > 0.25) or (direction < 0 and htf_trend_z < -0.25)
+        macro_agrees = (macro_trend_z * direction) > 0.25
+        if self.horizon_seconds in (900, 3600):
+            severe_htf_conflict = (direction * htf_trend_z) < -0.25 and selected_ev < 0.14
+        else:
+            severe_htf_conflict = (
+                (direction * htf_trend_z) < -1.15
+                and (macro_trend_z * direction) < -0.35
+                and selected_ev < 0.08
+            )
+        is_choppy = eff_ratio < 0.14 and genuine_squeeze_escape < 0.85 and selected_ev < 0.06
+        extreme_stress = vol_regime > 2.85 and atr_pct > 0.065
+        crowded_funding = (direction > 0 and funding_bps > 5.0) or (direction < 0 and funding_bps < -5.0)
+
+        reason_codes: list[str] = ["QUANT_MODEL_V5"]
+        conviction = base_conv
+        if htf_agrees:
+            conviction += 0.03
+            reason_codes.append("HTF_TREND_CONFIRMED")
+        elif severe_htf_conflict:
+            conviction -= 0.14
+            reason_codes.append("HTF_COUNTER_TREND")
+        if volume_z > 0.35:
+            conviction += 0.02
+            reason_codes.append("VOLUME_CONFIRMED")
+        if is_choppy:
+            conviction -= 0.18
+            reason_codes.append("CHOPPY_REGIME")
+        if crowded_funding:
+            conviction -= 0.05
+            reason_codes.append("HIGH_FUNDING_CAUTION")
+        if extreme_stress:
+            conviction -= 0.26
+            reason_codes.append("VOLATILITY_REGIME_UNSAFE")
+        if abs(ema_trend_z) >= 0.45 and eff_ratio >= 0.24:
+            reason_codes.append("TREND_MOMENTUM_ALIGNED")
+
+        if spread_bps > 12.0:
+            conviction -= 0.14
+            reason_codes.append("WIDE_SPREAD_CAUTION")
+        if flow_confirms:
+            conviction += 0.03
+            reason_codes.append("ORDER_FLOW_CONFIRMED")
+        elif flow_conflicts and selected_ev < 0.06:
+            conviction -= 0.05
+            reason_codes.append("ORDER_FLOW_DIVERGENCE")
+        if abs(sweep_score) >= 0.65 and (sweep_score * direction) > 0:
+            conviction += 0.03
+            reason_codes.append("LIQUIDITY_SWEEP_ALIGNED")
+        if range_comp_z < -0.55 and ev_adv > 0.03:
+            reason_codes.append("SQUEEZE_BREAKOUT_SETUP")
+
+        # Overextension warning only when extreme candle chase isn't backed by high calibrated EV
+        wick_reject = (direction * body_wick) < -0.75 and (direction * bb_z) > 1.50
+        sr_wall = (direction > 0 and range_pos_48 > 0.94 and taker_imbal_z < 0.10) or (
+            direction < 0 and range_pos_48 < -0.94 and taker_imbal_z > -0.10
+        )
+        vwap_overextended = (direction * vwap_dist_atr) > 2.40 and (direction * taker_imbal_z) < 0.10
+        macro_exhausted = (direction * macro_rsi_c) > 1.45 and (direction * bb_z) > 1.55
+        if (wick_reject or sr_wall or vwap_overextended or macro_exhausted) and selected_ev < 0.09:
+            if "MEAN_REVERSION_EXHAUSTION" not in reason_codes:
+                reason_codes.append("MEAN_REVERSION_EXHAUSTION")
+            conviction -= 0.12
+
+        # Live closed-1m tape protection for h<=60: prevents buying an active flash crash or already-spent parabolic spike
+        micro_shock_z = float(summary.get("micro1mShockZ", 0.0) or 0.0)
+        micro_flow_z = float(summary.get("micro1mFlow", 0.0) or 0.0)
+        if self.horizon_seconds <= 60 and abs(micro_shock_z) > 0.0:
+            if (micro_shock_z * direction) < -1.35 and (micro_flow_z * direction) < -0.20:
+                conviction -= 0.22
+                reason_codes.append("ORDER_FLOW_DIVERGENCE")
+                if "LOW_CONFIDENCE" not in reason_codes:
+                    reason_codes.append("LOW_CONFIDENCE")
+            elif (micro_shock_z * direction) > 1.75:
+                conviction -= 0.14
+                if "MEAN_REVERSION_EXHAUSTION" not in reason_codes:
+                    reason_codes.append("MEAN_REVERSION_EXHAUSTION")
+
+        if (
+            htf_agrees
+            and (direction * ema_trend_z) >= 0.20
+            and (flow_confirms or macro_agrees or (abs(sweep_score) >= 0.55 and (sweep_score * direction) > 0))
+        ):
+            reason_codes.append("TRIPLE_CONFLUENCE_CONFIRMED")
+            conviction += 0.04
+
+        min_ev = self.min_ev_r
+        min_conf = 0.18 if extreme_stress else 0.24
+        signal_confidence = _clip(conviction, min_conf, 0.94)
+        if selected_ev < min_ev or ev_adv < 0.015:
+            signal_confidence = min(signal_confidence, 0.51)
+        if "HTF_COUNTER_TREND" in reason_codes and "ORDER_FLOW_DIVERGENCE" in reason_codes:
+            signal_confidence = min(signal_confidence, 0.45)
+
+        if signal_confidence < 0.24 or extreme_stress:
+            predicted_log_return = direction * min(dyn_vol * 0.12, 0.0005)
+            if "LOW_CONFIDENCE" not in reason_codes:
+                reason_codes.append("LOW_CONFIDENCE")
+        elif selected_ev < min_ev or ev_adv < 0.015 or is_choppy or signal_confidence < 0.54:
+            chop_scale = 0.24 if is_choppy else (0.22 + 0.14 * _clip(selected_ev / max(min_ev * 2.0, 0.04), 0.0, 1.0))
+            predicted_log_return = direction * _clip(dyn_vol * chop_scale, dyn_vol * 0.18, dyn_vol * 0.45)
+            if signal_confidence < 0.54 and "LOW_CONFIDENCE" not in reason_codes:
+                reason_codes.append("LOW_CONFIDENCE")
+        else:
+            ev_boost = _clip((selected_ev - min_ev) / 0.14, 0.0, 1.0)
+            edge_mult = 0.46 + 0.65 * ev_boost + (0.08 if htf_agrees else 0.0) + (0.06 if flow_confirms else 0.0)
+            horizon_edge_floor = (
+                0.0026
+                if self.horizon_seconds <= 60
+                else (0.0035 if self.horizon_seconds <= 900 else 0.0044)
+            )
+            predicted_mag = _clip(dyn_vol * edge_mult, max(dyn_vol * 0.46, horizon_edge_floor), dyn_vol * 1.85)
+            predicted_log_return = direction * predicted_mag
+
+        if not math.isfinite(predicted_log_return) or not math.isfinite(dyn_vol):
+            raise ValueError("NON_FINITE_OUTPUT")
+
+        return {
+            "predictedLogReturn": float(predicted_log_return),
+            "volatilityEstimate": float(dyn_vol),
+            "calibrationVersion": self.calibration_version,
+            "reasonCodes": list(dict.fromkeys(reason_codes)),
+            "summaryExtras": {
+                "evLongR": round(ev_long, 4),
+                "evShortR": round(ev_short, 4),
+                "modelsAgreeCount": int(agree_count),
+                "pLongWin": round(p_long, 4),
+                "pShortWin": round(p_short, 4),
+                "barrierEvR": round(selected_ev, 4),
+                "evAdvantageR": round(ev_adv, 4),
+                "minEvR": round(min_ev, 4),
+                "compositeSignal": round((ev_long - ev_short) * 5.0, 4),
+                "signalConfidence": round(signal_confidence, 4),
+                "winProbabilityEstimate": round(win_prob, 4),
+            },
+        }
+
     def _score_regime_and_conviction(
         self,
         *,
@@ -426,8 +716,8 @@ class QuantHorizonModel:
     ) -> tuple[list[str], float, bool, bool, bool]:
         reason_codes: list[str] = [model_tag]
         htf_agrees = (direction > 0 and htf_trend_z > 0.25) or (direction < 0 and htf_trend_z < -0.25)
-        htf_conflicts = (direction > 0 and htf_trend_z < -0.55) or (direction < 0 and htf_trend_z > 0.55)
-        is_choppy = eff_ratio < 0.20 and abs(ema_trend_z) < 0.50 and abs(bb_z) < 1.85 and extra_chop_escape < 0.85
+        htf_conflicts = (direction > 0 and htf_trend_z < -0.85) or (direction < 0 and htf_trend_z > 0.85)
+        is_choppy = eff_ratio < 0.18 and abs(ema_trend_z) < 0.45 and abs(bb_z) < 1.85 and extra_chop_escape < 0.85
         extreme_stress = vol_regime > 2.85 and atr_pct > 0.065
 
         exhausted_long = direction > 0 and ((rsi_centered > 0.85 and bb_z > 1.55) or bb_z > 2.05)
@@ -521,7 +811,7 @@ class QuantHorizonModel:
                 + w_b * _clip(z_bar, -3.0, 3.0)
                 + w_l * _clip(z_lin, -3.0, 3.0)
             )
-            impulse_w = 0.0 if self.horizon_seconds <= 60 else (0.08 if self.horizon_seconds <= 900 else 0.16)
+            impulse_w = 0.12 if self.horizon_seconds <= 60 else (0.10 if self.horizon_seconds <= 900 else 0.16)
             combined_dir = (1.0 - impulse_w) * raw_ens_dir + impulse_w * _clip(live_impulse, -1.2, 1.2)
             direction = 1.0 if combined_dir >= 0.0 else -1.0
             agree_count = (
@@ -565,7 +855,7 @@ class QuantHorizonModel:
                 + 0.50 * _clip(barrier_z, -2.5, 2.5)
                 + 0.16 * _clip(lin_agree if self.logit_intercept is not None else trend_composite, -2.0, 2.0)
             )
-            impulse_w = 0.0 if self.horizon_seconds <= 60 else (0.08 if self.horizon_seconds <= 900 else 0.16)
+            impulse_w = 0.12 if self.horizon_seconds <= 60 else (0.10 if self.horizon_seconds <= 900 else 0.16)
             combined_dir = (1.0 - impulse_w) * raw_ens_dir + impulse_w * _clip(live_impulse, -1.2, 1.2)
             direction = 1.0 if combined_dir >= 0.0 else -1.0
             agree_count = (

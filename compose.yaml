@@ -9,7 +9,9 @@ services:
     container_name: CryptoLab
     ports:
       - "127.0.0.1:5173:5173"
+      - "[::1]:5173:5173"
       - "127.0.0.1:8080:8080"
+      - "[::1]:8080:8080"
     environment:
       WEB_ORIGIN: http://localhost:5173
       ADMIN_BOOTSTRAP_EMAIL: ${ADMIN_BOOTSTRAP_EMAIL:-admin.com}
