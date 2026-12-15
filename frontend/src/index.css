@@ -185,6 +185,31 @@ html.dark {
   }
 }
 
+/* Metin seçimi (::selection) — açık ve koyu modda yüksek kontrastlı CryptoLab vurgusu */
+::selection,
+*::selection {
+  background-color: #0f766e;
+  color: #ffffff;
+}
+
+::-moz-selection,
+*::-moz-selection {
+  background-color: #0f766e;
+  color: #ffffff;
+}
+
+html.dark ::selection,
+html.dark *::selection {
+  background-color: #14b8a6;
+  color: #080b0e;
+}
+
+html.dark ::-moz-selection,
+html.dark *::-moz-selection {
+  background-color: #14b8a6;
+  color: #080b0e;
+}
+
 .tabular-nums {
   font-variant-numeric: tabular-nums;
 }
@@ -337,6 +362,10 @@ html.dark .text-\[\#262626\] {
   color: #dcdfe6 !important;
 }
 
+html.dark .text-\[\#404040\] {
+  color: #c7cdd8 !important;
+}
+
 html.dark .text-\[\#525252\] {
   color: #b8bec9 !important;
 }
@@ -457,4 +486,111 @@ html.dark table thead tr {
 
 html.dark table tbody tr:hover {
   background-color: #1c2028 !important;
+}
+
+/* Özel CryptoLab seçim kutuları (varsayılan mavi işletim sistemi menüsü yerine tema uyumlu hover + vurgu) */
+[data-select-trigger] {
+  background-color: #f5f5f5;
+  color: #0a0a0a;
+  border-color: #e5e5e5;
+}
+
+[data-select-trigger]:hover:not(:disabled),
+[data-select-trigger][data-open='true']:not(:disabled) {
+  background-color: #ffffff;
+  border-color: #0a0a0a;
+}
+
+[data-select-trigger][data-error='true'] {
+  border-color: #dc2626;
+}
+
+[data-select-menu] {
+  background-color: #ffffff;
+  color: #0a0a0a;
+  border-color: #d4d4d4;
+  box-shadow: 0 12px 28px rgba(10, 10, 10, 0.14);
+}
+
+[data-select-option] {
+  color: #171717;
+  background-color: transparent;
+}
+
+[data-select-option][data-highlighted='true']:not([data-selected='true']):not(:disabled),
+[data-select-option]:hover:not([data-selected='true']):not(:disabled) {
+  background-color: #f3efe8;
+  color: #0a0a0a;
+  box-shadow: inset 3px 0 0 #a67c52;
+}
+
+[data-select-option][data-selected='true'] {
+  background-color: #0a0a0a;
+  color: #ffffff;
+  font-weight: 600;
+  box-shadow: inset 3px 0 0 #e3c396;
+}
+
+[data-select-option][data-selected='true']:hover:not(:disabled),
+[data-select-option][data-selected='true'][data-highlighted='true']:not(:disabled) {
+  background-color: #262626;
+}
+
+html.dark [data-select-trigger] {
+  background-color: #101216 !important;
+  color: #eceef2 !important;
+  border-color: #2f343f !important;
+}
+
+html.dark [data-select-trigger]:hover:not(:disabled),
+html.dark [data-select-trigger][data-open='true']:not(:disabled) {
+  background-color: #171b22 !important;
+  border-color: #14b8a6 !important;
+}
+
+html.dark [data-select-trigger][data-error='true'] {
+  border-color: #ef4444 !important;
+}
+
+html.dark [data-select-menu] {
+  background-color: #14171d !important;
+  color: #eceef2 !important;
+  border-color: #323744 !important;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.65) !important;
+}
+
+html.dark [data-select-option] {
+  color: #d8dce4 !important;
+  background-color: transparent !important;
+}
+
+html.dark [data-select-option][data-highlighted='true']:not([data-selected='true']):not(:disabled),
+html.dark [data-select-option]:hover:not([data-selected='true']):not(:disabled) {
+  background-color: #1f2730 !important;
+  color: #ffffff !important;
+  box-shadow: inset 3px 0 0 #14b8a6 !important;
+}
+
+html.dark [data-select-option][data-selected='true'] {
+  background-color: #0f766e !important;
+  color: #ffffff !important;
+  font-weight: 600;
+  box-shadow: inset 3px 0 0 #5eead4 !important;
+}
+
+html.dark [data-select-option][data-selected='true']:hover:not(:disabled),
+html.dark [data-select-option][data-selected='true'][data-highlighted='true']:not(:disabled) {
+  background-color: #0d9488 !important;
+}
+
+html.dark [data-testid="timeframe-more-menu"] [role="menuitemradio"]:not(.bg-\[\#0a0a0a\]):hover {
+  background-color: #1f2730 !important;
+  border-color: #14b8a6 !important;
+  color: #ffffff !important;
+}
+
+html.dark [role="menu"] [role="menuitem"]:not(.bg-\[\#0a0a0a\]):hover {
+  background-color: #1f2730 !important;
+  color: #ffffff !important;
+  box-shadow: inset 3px 0 0 #14b8a6;
 }

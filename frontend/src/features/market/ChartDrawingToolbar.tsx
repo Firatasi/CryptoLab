@@ -268,10 +268,10 @@ export function ChartDrawingToolbar({
                           role="menuitem"
                           onClick={() => pickTool(group.category, toolId)}
                           className={cn(
-                            'flex w-full items-center justify-between gap-2 px-2 py-1.5 text-left text-xs transition-colors',
+                            'flex w-full items-center justify-between gap-2 px-2 py-1.5 text-left text-xs transition-all duration-150',
                             selected
-                              ? 'bg-[#0a0a0a] text-white'
-                              : 'text-[#0a0a0a] hover:bg-[#f5f5f5]',
+                              ? 'bg-[#0a0a0a] text-white shadow-[inset_3px_0_0_#e3c396] hover:bg-[#262626] dark:shadow-[inset_3px_0_0_#5eead4]'
+                              : 'text-[#0a0a0a] hover:bg-[#f3efe8] hover:shadow-[inset_3px_0_0_#a67c52] dark:hover:bg-[#1f2730] dark:hover:text-white dark:hover:shadow-[inset_3px_0_0_#14b8a6]',
                           )}
                         >
                           <span className="flex items-center gap-2">

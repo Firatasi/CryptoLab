@@ -138,10 +138,10 @@ export function ChartTimeframeSelector({
                           setMenuOpen(false);
                         }}
                         className={cn(
-                          'flex flex-col items-center justify-center border px-1.5 py-1 font-mono text-[11px] transition-colors',
+                          'flex flex-col items-center justify-center border px-1.5 py-1 font-mono text-[11px] transition-all duration-150',
                           selected
-                            ? 'border-[#0a0a0a] bg-[#0a0a0a] font-semibold text-white'
-                            : 'border-[#e5e5e5] bg-[#f5f5f5] text-[#404040] hover:border-[#0a0a0a] hover:text-[#0a0a0a]',
+                            ? 'border-[#0a0a0a] bg-[#0a0a0a] font-semibold text-white hover:bg-[#262626] dark:hover:bg-[#115e59]'
+                            : 'border-[#e5e5e5] bg-[#f5f5f5] text-[#404040] hover:border-[#a67c52] hover:bg-[#f3efe8] hover:text-[#0a0a0a] dark:hover:border-[#14b8a6] dark:hover:bg-[#1f2730] dark:hover:text-white',
                         )}
                       >
                         <span>{opt.label}</span>

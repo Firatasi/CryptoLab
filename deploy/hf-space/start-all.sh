@@ -139,6 +139,41 @@ export MARKET_SCHEDULING_ENABLED="false"
 export EUREKA_SERVER_RESPONSE_CACHE_UPDATE_INTERVAL_MS="3000"
 export EUREKA_CLIENT_REGISTRY_FETCH_INTERVAL_SECONDS="5"
 export EUREKA_INSTANCE_LEASE_RENEWAL_INTERVAL_IN_SECONDS="10"
+export EUREKA_CLIENT_INSTANCE_INFO_REPLICATION_INTERVAL_SECONDS="3"
+
+wait_eureka_up() {
+  local timeout="${1:-45}"
+  shift
+  local apps=("$@")
+  local deadline=$((SECONDS + timeout))
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    if curl -sf -H "Accept: application/json" http://127.0.0.1:8761/eureka/apps \
+      | "$PYTHON_BIN" -c '
+import json, sys
+required = set(sys.argv[1:])
+try:
+    data = json.load(sys.stdin)
+    raw = data.get("applications", {}).get("application", [])
+    if isinstance(raw, dict):
+        raw = [raw]
+    up = set()
+    for app in raw:
+        name = app.get("name", "")
+        inst = app.get("instance", [])
+        if isinstance(inst, dict):
+            inst = [inst]
+        if any(i.get("status") == "UP" for i in inst):
+            up.add(name)
+    sys.exit(0 if required.issubset(up) else 1)
+except Exception:
+    sys.exit(1)
+' "${apps[@]}" 2>/dev/null; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
 
 # Internal service mesh addresses
 export MARKET_DATA_URL="http://127.0.0.1:8082"
@@ -234,7 +269,7 @@ MARKET_PID="$LAST_PID"
 AI_MODEL_PID=$!
 PIDS+=("$AI_MODEL_PID")
 
-(cd /app/ai && exec "$UVICORN_BIN" app.api.training_api:create_training_app --host 127.0.0.1 --port 8092 --factory --no-access-log) > >(stdbuf -oL sed -u "s/^/[ai-training] /") 2>&1 &
+(cd /app/ai && exec "$UVICORN_BIN" app.training_main:app --host 127.0.0.1 --port 8092 --no-access-log) > >(stdbuf -oL sed -u "s/^/[ai-training] /") 2>&1 &
 AI_TRAIN_PID=$!
 PIDS+=("$AI_TRAIN_PID")
 
@@ -264,8 +299,13 @@ wait_http "reporting-service" "http://127.0.0.1:8085/actuator/health" "$REPORT_P
 wait_http "strategy-service" "http://127.0.0.1:8084/actuator/health" "$STRATEGY_PID" 120
 wait_http "account-service" "http://127.0.0.1:8086/actuator/health" "$ACCOUNT_PID" 120
 
-# Allow Eureka registry cache (3s) + client fetch (5s) to converge before gateway traffic arrives
-sleep 6
+# Wait for every backend service to report UP in Eureka before starting API Gateway
+if wait_eureka_up 45 IDENTITY-SERVICE MARKET-DATA-SERVICE SIMULATION-SERVICE STRATEGY-SERVICE REPORTING-SERVICE ACCOUNT-SERVICE; then
+  echo "[ready] eureka-backend-services-up"
+else
+  echo "[WARN] Some Eureka backend services still converging; continuing..."
+fi
+sleep 2
 
 # Stage 5: Public API Gateway on Hugging Face Port 7860
 export SERVER_ADDRESS="0.0.0.0"
@@ -273,6 +313,13 @@ export SERVER_PORT="${PORT:-7860}"
 start_java "api-gateway" "api-gateway.jar" "-Xms192m -Xmx512m"
 GATEWAY_PID="$LAST_PID"
 wait_http "api-gateway" "http://127.0.0.1:${SERVER_PORT}/actuator/health" "$GATEWAY_PID" 120
+wait_eureka_up 30 API-GATEWAY || true
+for _ in $(seq 1 20); do
+  if curl -sf "http://127.0.0.1:${SERVER_PORT}/.well-known/jwks.json" >/dev/null 2>&1; then
+    break
+  fi
+  sleep 1
+done
 
 echo "[ready] CryptoLab unified stack listening on 0.0.0.0:${SERVER_PORT}"
 
