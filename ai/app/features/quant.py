@@ -1,4 +1,4 @@
-"""Causal multi-horizon quantitative feature pipeline (features-quant-v4 + v3 compat).
+"""Causal multi-horizon quantitative feature pipeline (features-quant-v5 + v4/v3 compat).
 
 Serving-safe: uses only Python stdlib (no sklearn/torch/pickle).
 Strictly causal: consumes only finalized bars with close_time <= as_of and available_at <= as_of.
@@ -17,7 +17,8 @@ from uuid import UUID
 from app.features.pipeline import Candle
 
 QUANT_FEATURE_VERSION_V3 = "features-quant-v3"
-QUANT_FEATURE_VERSION = "features-quant-v4"
+QUANT_FEATURE_VERSION_V4 = "features-quant-v4"
+QUANT_FEATURE_VERSION = "features-quant-v5"
 
 QUANT_FEATURE_NAMES_V3: tuple[str, ...] = (
     "ret_1",
@@ -36,7 +37,7 @@ QUANT_FEATURE_NAMES_V3: tuple[str, ...] = (
     "funding_rate_bps",
 )
 
-QUANT_FEATURE_NAMES: tuple[str, ...] = QUANT_FEATURE_NAMES_V3 + (
+QUANT_FEATURE_NAMES_V4: tuple[str, ...] = QUANT_FEATURE_NAMES_V3 + (
     "taker_imbalance_z",
     "cum_delta_z",
     "vwap_dist_atr",
@@ -45,13 +46,25 @@ QUANT_FEATURE_NAMES: tuple[str, ...] = QUANT_FEATURE_NAMES_V3 + (
     "body_wick_imbalance",
 )
 
+QUANT_FEATURE_NAMES: tuple[str, ...] = QUANT_FEATURE_NAMES_V4 + (
+    "range_pos_48",
+    "range_pos_120",
+    "ctx_rsi_centered",
+    "ctx_macro_z",
+    "macro_trend_z",
+    "macro_rsi_centered",
+    "pullback_div",
+)
+
 HORIZON_TIMEFRAMES: dict[int, dict[str, Any]] = {
     60: {
-        "primary_interval": "1m",
-        "primary_seconds": 60,
+        "primary_interval": "5m",
+        "primary_seconds": 300,
         "context_interval": "15m",
         "context_seconds": 900,
-        "target_bars": 5,
+        "macro_interval": "1h",
+        "macro_seconds": 3600,
+        "target_bars": 2,
         "min_bars": 60,
     },
     900: {
@@ -59,6 +72,8 @@ HORIZON_TIMEFRAMES: dict[int, dict[str, Any]] = {
         "primary_seconds": 900,
         "context_interval": "1h",
         "context_seconds": 3600,
+        "macro_interval": "4h",
+        "macro_seconds": 14400,
         "target_bars": 3,
         "min_bars": 60,
     },
@@ -67,6 +82,8 @@ HORIZON_TIMEFRAMES: dict[int, dict[str, Any]] = {
         "primary_seconds": 3600,
         "context_interval": "4h",
         "context_seconds": 14400,
+        "macro_interval": "1d",
+        "macro_seconds": 86400,
         "target_bars": 3,
         "min_bars": 60,
     },
@@ -75,6 +92,8 @@ HORIZON_TIMEFRAMES: dict[int, dict[str, Any]] = {
         "primary_seconds": 14400,
         "context_interval": "1d",
         "context_seconds": 86400,
+        "macro_interval": "1d",
+        "macro_seconds": 86400,
         "target_bars": 6,
         "min_bars": 60,
     },
@@ -83,6 +102,8 @@ HORIZON_TIMEFRAMES: dict[int, dict[str, Any]] = {
         "primary_seconds": 86400,
         "context_interval": "1d",
         "context_seconds": 86400,
+        "macro_interval": "1d",
+        "macro_seconds": 86400,
         "target_bars": 7,
         "min_bars": 60,
     },
@@ -106,6 +127,7 @@ def compute_quant_schema_hash(
 
 
 QUANT_SCHEMA_HASH = compute_quant_schema_hash(QUANT_FEATURE_VERSION, QUANT_FEATURE_NAMES)
+QUANT_SCHEMA_HASH_V4 = compute_quant_schema_hash(QUANT_FEATURE_VERSION_V4, QUANT_FEATURE_NAMES_V4)
 QUANT_SCHEMA_HASH_V3 = compute_quant_schema_hash(QUANT_FEATURE_VERSION_V3, QUANT_FEATURE_NAMES_V3)
 
 
@@ -207,17 +229,46 @@ def _filter_causal_bars(
     return dedup
 
 
-def _compute_htf_trend_z(context_bars: Sequence[Candle], instrument_id: UUID, as_of: datetime) -> float:
-    eligible = _filter_causal_bars(context_bars, instrument_id, as_of)
+def _compute_tf_regime_stats(
+    bars: Sequence[Candle],
+    instrument_id: UUID,
+    as_of: datetime,
+) -> tuple[float, float, float]:
+    """Returns (ema9_21_z, ema20_50_z, rsi_centered) on strictly causal higher-timeframe bars."""
+    eligible = _filter_causal_bars(bars, instrument_id, as_of)
     if len(eligible) < 25:
-        return 0.0
+        return 0.0, 0.0, 0.0
     closes = [float(b.close) for b in eligible[-80:]]
     atr = _sma_atr(eligible[-25:], 14)
     if atr <= 1e-12:
         atr = max(closes[-1] * 0.002, 1e-9)
     ema9 = _ema_series(closes, 9)[-1]
     ema21 = _ema_series(closes, 21)[-1]
-    return _clip((ema9 - ema21) / atr, -4.0, 4.0)
+    fast_z = _clip((ema9 - ema21) / atr, -4.0, 4.0)
+    if len(closes) >= 40:
+        ema20 = _ema_series(closes, 20)[-1]
+        ema50 = _ema_series(closes, 50)[-1]
+        macro_z = _clip((ema20 - ema50) / atr, -4.0, 4.0)
+    else:
+        macro_z = fast_z
+    rsi_c = _clip((_rsi(closes, 14) - 50.0) / 25.0, -2.0, 2.0)
+    return fast_z, macro_z, rsi_c
+
+
+def _compute_htf_trend_z(context_bars: Sequence[Candle], instrument_id: UUID, as_of: datetime) -> float:
+    fast_z, _, _ = _compute_tf_regime_stats(context_bars, instrument_id, as_of)
+    return fast_z
+
+
+def _compute_range_position(recent: Sequence[Candle], window: int, last_close: float) -> float:
+    """Normalized [-1, 1] price position inside prior window high/low support-resistance band."""
+    win = recent[-window:] if len(recent) >= window else recent
+    if len(win) < 2:
+        return 0.0
+    prior_hi = max(float(b.high) for b in win[:-1])
+    prior_lo = min(float(b.low) for b in win[:-1])
+    span = max(prior_hi - prior_lo, last_close * 1e-4)
+    return _clip(2.0 * ((last_close - prior_lo) / span) - 1.0, -1.0, 1.0)
 
 
 def _bar_taker_imbalance(bar: Candle, eps: float) -> float:
@@ -360,17 +411,21 @@ def build_quant_features(
     context_bars: Sequence[Candle] | None = None,
     funding_rate: float = 0.0,
     feature_version: str = QUANT_FEATURE_VERSION,
+    macro_bars: Sequence[Candle] | None = None,
 ) -> QuantFeatureSnapshot:
     """Computes strictly causal multi-horizon quantitative features aligned to horizon_seconds."""
     _require_utc(as_of, "ASOF_UTC_REQUIRED")
     if horizon_seconds not in HORIZON_TIMEFRAMES:
         raise ValueError("UNSUPPORTED_HORIZON")
-    if feature_version not in (QUANT_FEATURE_VERSION, QUANT_FEATURE_VERSION_V3):
+    if feature_version not in (QUANT_FEATURE_VERSION, QUANT_FEATURE_VERSION_V4, QUANT_FEATURE_VERSION_V3):
         raise ValueError("UNSUPPORTED_FEATURE_VERSION")
 
-    active_schema_hash = (
-        QUANT_SCHEMA_HASH_V3 if feature_version == QUANT_FEATURE_VERSION_V3 else QUANT_SCHEMA_HASH
-    )
+    if feature_version == QUANT_FEATURE_VERSION_V3:
+        active_schema_hash = QUANT_SCHEMA_HASH_V3
+    elif feature_version == QUANT_FEATURE_VERSION_V4:
+        active_schema_hash = QUANT_SCHEMA_HASH_V4
+    else:
+        active_schema_hash = QUANT_SCHEMA_HASH
     cfg = HORIZON_TIMEFRAMES[horizon_seconds]
     primary_secs: int = cfg["primary_seconds"]
     min_bars: int = cfg["min_bars"]
@@ -496,9 +551,21 @@ def build_quant_features(
         volume_z_20 = 0.0
 
     if context_bars is not None and cfg["context_interval"] != cfg["primary_interval"]:
-        htf_trend_z = _compute_htf_trend_z(context_bars, instrument_id, as_of)
+        htf_trend_z, ctx_macro_z, ctx_rsi_centered = _compute_tf_regime_stats(context_bars, instrument_id, as_of)
     else:
         htf_trend_z = ema_macro_z
+        ctx_macro_z = ema_macro_z
+        ctx_rsi_centered = rsi_14_centered
+
+    if macro_bars is not None and cfg.get("macro_interval") and cfg["macro_interval"] != cfg["context_interval"]:
+        macro_trend_z, _, macro_rsi_centered = _compute_tf_regime_stats(macro_bars, instrument_id, as_of)
+    else:
+        macro_trend_z = ctx_macro_z
+        macro_rsi_centered = ctx_rsi_centered
+
+    range_pos_48 = _compute_range_position(recent, 48, last_close)
+    range_pos_120 = _compute_range_position(recent, 120, last_close)
+    pullback_div = _clip(ret_1 - 0.25 * ret_8, -2.0, 2.0)
 
     funding_rate_bps = _clip(funding_rate * 10000.0, -15.0, 15.0)
     micro = _compute_microstructure_features(recent, last_close, atr_safe)
@@ -519,22 +586,33 @@ def build_quant_features(
         htf_trend_z,
         funding_rate_bps,
     )
+    v4_vector = base_vector + (
+        micro["taker_imbalance_z"],
+        micro["cum_delta_z"],
+        micro["vwap_dist_atr"],
+        micro["liquidity_sweep_score"],
+        micro["range_compression_z"],
+        micro["body_wick_imbalance"],
+    )
     if feature_version == QUANT_FEATURE_VERSION_V3:
         vector = base_vector
+    elif feature_version == QUANT_FEATURE_VERSION_V4:
+        vector = v4_vector
     else:
-        vector = base_vector + (
-            micro["taker_imbalance_z"],
-            micro["cum_delta_z"],
-            micro["vwap_dist_atr"],
-            micro["liquidity_sweep_score"],
-            micro["range_compression_z"],
-            micro["body_wick_imbalance"],
+        vector = v4_vector + (
+            range_pos_48,
+            range_pos_120,
+            ctx_rsi_centered,
+            ctx_macro_z,
+            macro_trend_z,
+            macro_rsi_centered,
+            pullback_div,
         )
 
     # Human-readable regime classification for observability & downstream risk refinement
     if vol_regime_ratio >= 2.6 and atr_pct >= 0.045:
         regime = "HIGH_VOL_STRESS"
-    elif efficiency_ratio_14 < 0.20 and abs(ema_trend_z) < 0.45:
+    elif efficiency_ratio_14 < 0.22 and abs(ema_trend_z) < 0.45:
         regime = "CHOPPY"
     elif ema_trend_z >= 0.40 and htf_trend_z >= 0.0:
         regime = "TREND_UP"
@@ -547,6 +625,7 @@ def build_quant_features(
         "featureVersion": feature_version,
         "interval": cfg["primary_interval"],
         "contextInterval": cfg["context_interval"],
+        "macroInterval": cfg.get("macro_interval", cfg["context_interval"]),
         "targetBars": target_bars,
         "barsUsed": len(recent),
         "latestBarCloseTime": latest_close_time.isoformat().replace("+00:00", "Z"),
@@ -560,6 +639,11 @@ def build_quant_features(
         "emaTrendZ": round(ema_trend_z, 4),
         "emaMacroZ": round(ema_macro_z, 4),
         "htfTrendZ": round(htf_trend_z, 4),
+        "ctxMacroZ": round(ctx_macro_z, 4),
+        "macroTrendZ": round(macro_trend_z, 4),
+        "macroRsiCentered": round(macro_rsi_centered, 4),
+        "rangePos48": round(range_pos_48, 4),
+        "rangePos120": round(range_pos_120, 4),
         "macdHistAtr": round(macd_hist_atr, 4),
         "bbZScore": round(bb_zscore_20, 4),
         "volRegimeRatio": round(vol_regime_ratio, 4),

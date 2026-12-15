@@ -1,4 +1,4 @@
-"""Unit, tree-parity & serving tests for features-quant-v4 & quant-horizon-v4 (+ v3 compat)."""
+"""Unit, tree-parity & serving tests for features-quant-v5 & quant-horizon-v5 (+ v4/v3 compat)."""
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import math
@@ -10,12 +10,15 @@ from app.features.quant import (
     HORIZON_TIMEFRAMES,
     QUANT_FEATURE_NAMES,
     QUANT_FEATURE_NAMES_V3,
+    QUANT_FEATURE_NAMES_V4,
     QUANT_FEATURE_VERSION,
     QUANT_FEATURE_VERSION_V3,
+    QUANT_FEATURE_VERSION_V4,
     QUANT_SCHEMA_HASH,
     build_quant_features,
 )
 from app.inference.quant_model import QuantHorizonModel, eval_gbdt_prob, eval_gbdt_raw
+from app.infrastructure.live_market import LiveMarketDatasetReader
 from app.main import registry
 
 
@@ -81,6 +84,13 @@ def test_quant_features_causal_filtering_and_horizon_alignment() -> None:
             volume=Decimal("99999"),
         )
         context = _make_series(inst_id, cfg["context_interval"], c_secs, 60, as_of, trend_per_bar=0.004)
+        macro_iv = cfg.get("macro_interval", cfg["context_interval"])
+        macro_secs = int(cfg.get("macro_seconds", c_secs))
+        macro = (
+            _make_series(inst_id, macro_iv, macro_secs, 60, as_of, trend_per_bar=0.003)
+            if macro_iv not in (cfg["primary_interval"], cfg["context_interval"])
+            else None
+        )
 
         snap_clean = build_quant_features(
             primary_bars=primary,
@@ -90,6 +100,7 @@ def test_quant_features_causal_filtering_and_horizon_alignment() -> None:
             dataset_hash="sha256:test",
             context_bars=context,
             funding_rate=0.0001,
+            macro_bars=macro,
         )
         snap_with_future = build_quant_features(
             primary_bars=[*primary, future_bar],
@@ -99,14 +110,29 @@ def test_quant_features_causal_filtering_and_horizon_alignment() -> None:
             dataset_hash="sha256:test",
             context_bars=context,
             funding_rate=0.0001,
+            macro_bars=macro,
         )
 
         assert snap_clean.quality == "READY"
-        assert len(snap_clean.vector) == len(QUANT_FEATURE_NAMES) == 20
+        assert len(snap_clean.vector) == len(QUANT_FEATURE_NAMES) == 27
         assert snap_clean.summary["interval"] == cfg["primary_interval"]
         assert snap_clean.summary["contextInterval"] == cfg["context_interval"]
         assert snap_clean.vector == snap_with_future.vector
         assert snap_clean.id == snap_with_future.id
+
+        snap_v4 = build_quant_features(
+            primary_bars=primary,
+            instrument_id=inst_id,
+            horizon_seconds=horizon,
+            as_of=as_of,
+            dataset_hash="sha256:test",
+            context_bars=context,
+            funding_rate=0.0001,
+            feature_version=QUANT_FEATURE_VERSION_V4,
+        )
+        assert snap_v4.quality == "READY"
+        assert len(snap_v4.vector) == len(QUANT_FEATURE_NAMES_V4) == 20
+        assert snap_v4.vector == snap_clean.vector[:20]
 
         snap_v3 = build_quant_features(
             primary_bars=primary,
@@ -173,11 +199,18 @@ def test_trained_active_bundle_loaded_and_predicts_all_horizons() -> None:
         as_of = datetime(2026, 11, 13, 12, 0, tzinfo=timezone.utc)
         p_bars = _make_series(inst_id, cfg["primary_interval"], cfg["primary_seconds"], 90, as_of, trend_per_bar=0.0025, taker_buy_ratio=0.68)
         c_bars = _make_series(inst_id, cfg["context_interval"], cfg["context_seconds"], 60, as_of, trend_per_bar=0.003)
-        snap = build_quant_features(p_bars, inst_id, h, as_of, "sha256:t", context_bars=c_bars)
+        macro_iv = cfg.get("macro_interval", cfg["context_interval"])
+        macro_secs = int(cfg.get("macro_seconds", cfg["context_seconds"]))
+        m_bars = (
+            _make_series(inst_id, macro_iv, macro_secs, 60, as_of, trend_per_bar=0.003)
+            if macro_iv not in (cfg["primary_interval"], cfg["context_interval"])
+            else None
+        )
+        snap = build_quant_features(p_bars, inst_id, h, as_of, "sha256:t", context_bars=c_bars, macro_bars=m_bars)
         assert snap.quality == "READY"
         out = model.predict_quant(snap.vector, h, snap.horizon_vol, snap.summary)
         assert out is not None
-        assert "QUANT_MODEL_V4" in out["reasonCodes"]
+        assert "QUANT_MODEL_V5" in out["reasonCodes"]
         assert out["volatilityEstimate"] > 0
         extras = out["summaryExtras"]
         assert 0.0 < extras["pLongWin"] < 1.0
@@ -227,3 +260,95 @@ def test_pure_python_gbdt_parity_with_sklearn() -> None:
     sk_prob = clf.predict_proba(x[:40])[:, 1]
     py_prob = [eval_gbdt_prob(exp_clf, r) for r in test_x]
     assert max(abs(a - b) for a, b in zip(sk_prob.tolist(), py_prob)) < 1e-6
+
+
+def test_quant_v5_closed_1m_tape_shock_veto() -> None:
+    bundle = registry.active(60)
+    model = registry.get(bundle.bundleId).models[60]
+    assert isinstance(model, QuantHorizonModel)
+
+    inst_id = uuid4()
+    as_of = datetime(2026, 11, 13, 12, 0, tzinfo=timezone.utc)
+    p_bars = _make_series(inst_id, "5m", 300, 90, as_of, trend_per_bar=0.0020, taker_buy_ratio=0.65)
+    c_bars = _make_series(inst_id, "15m", 900, 60, as_of, trend_per_bar=0.0025)
+    m_bars = _make_series(inst_id, "1h", 3600, 60, as_of, trend_per_bar=0.0025)
+    snap = build_quant_features(p_bars, inst_id, 60, as_of, "sha256:v5", context_bars=c_bars, macro_bars=m_bars)
+    assert snap.quality == "READY"
+
+    base_out = model.predict_quant(snap.vector, 60, snap.horizon_vol, dict(snap.summary))
+    assert base_out is not None
+    direction = 1.0 if base_out["predictedLogReturn"] >= 0 else -1.0
+
+    adverse_summary = {
+        **snap.summary,
+        "micro1mShockZ": -2.4 * direction,
+        "micro1mFlow": -0.70 * direction,
+    }
+    vetoed_out = model.predict_quant(snap.vector, 60, snap.horizon_vol, adverse_summary)
+    assert vetoed_out is not None
+    assert "ORDER_FLOW_DIVERGENCE" in vetoed_out["reasonCodes"]
+    assert "LOW_CONFIDENCE" in vetoed_out["reasonCodes"]
+    assert vetoed_out["summaryExtras"]["signalConfidence"] <= base_out["summaryExtras"]["signalConfidence"] - 0.15
+
+
+def test_live_market_reader_intra_minute_hash_stability() -> None:
+    import httpx
+
+    inst_id = uuid4()
+    base_time = datetime(2026, 11, 13, 12, 0, tzinfo=timezone.utc)
+    spread_state = {"step": 0}
+
+    def _bars_payload(step_sec: int, count: int, open_tail: bool = False) -> dict:
+        bars = []
+        for idx in range(count):
+            ct = base_time - timedelta(seconds=step_sec * (count - 1 - idx))
+            ot = ct - timedelta(seconds=step_sec)
+            px = 100.0 + idx * 0.1
+            is_closed = not (open_tail and idx == count - 1)
+            bars.append(
+                {
+                    "openTime": ot.isoformat().replace("+00:00", "Z"),
+                    "closeTime": ct.isoformat().replace("+00:00", "Z"),
+                    "open": f"{px - 0.05:.4f}",
+                    "high": f"{px + 0.25:.4f}",
+                    "low": f"{px - 0.20:.4f}",
+                    "close": f"{(px + 25.0 if not is_closed else px):.4f}",
+                    "volume": "500.0",
+                    "takerBuyVolume": "300.0",
+                    "closed": is_closed,
+                }
+            )
+        return {"asOf": base_time.isoformat().replace("+00:00", "Z"), "bars": bars}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/market/quotes":
+            step = spread_state["step"]
+            bid = 64000.00
+            ask = 64012.00 if step == 0 else 64020.00  # 1.87 bps vs 3.12 bps (both <= 10 bps)
+            funding = "0.000101" if step == 0 else "0.000102"
+            return httpx.Response(200, json={"bid": str(bid), "ask": str(ask), "fundingRate": funding})
+        if request.url.path == "/api/v1/market/candles":
+            iv = request.url.params.get("interval", "5m")
+            if iv == "5m":
+                return httpx.Response(200, json=_bars_payload(300, 120, open_tail=True))
+            if iv == "15m":
+                return httpx.Response(200, json=_bars_payload(900, 80, open_tail=True))
+            if iv == "1h":
+                return httpx.Response(200, json=_bars_payload(3600, 80, open_tail=True))
+            if iv == "1m":
+                return httpx.Response(200, json=_bars_payload(60, 25, open_tail=True))
+        return httpx.Response(404)
+
+    reader = LiveMarketDatasetReader(base_url="http://mock.local")
+    reader._client = httpx.Client(base_url="http://mock.local", transport=httpx.MockTransport(handler))
+    reader._uuid_symbol_cache[str(inst_id).lower()] = "BTCUSDT"
+
+    snap_a = reader.read_quant_inputs(inst_id, 60)
+    spread_state["step"] = 1
+    snap_b = reader.read_quant_inputs(inst_id, 60)
+
+    # Normal sub-10bps quote jitter & unclosed candle flicker must NOT invalidate deterministic dataset hash
+    assert snap_a["content_hash"] == snap_b["content_hash"]
+    assert snap_a["micro_1m_shock_z"] == snap_b["micro_1m_shock_z"]
+    assert all(b.finalized for b in snap_a["primary_bars"])
+    assert len(snap_a["primary_bars"]) == 119

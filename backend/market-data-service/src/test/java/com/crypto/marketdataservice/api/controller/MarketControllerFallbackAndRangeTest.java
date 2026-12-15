@@ -177,4 +177,41 @@ class MarketControllerFallbackAndRangeTest {
             hub.shutdown();
         }
     }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void getCandlesSetsClosedFlagByCloseTimeAndPrefersRecentPerpCacheOverSpotFallback() throws Exception {
+        BinanceFuturesStreamHub hub = BinanceFuturesStreamHub.disabled(objectMapper);
+        try {
+            PublicMarketHttp mockPrimaryHttp = Mockito.mock(PublicMarketHttp.class);
+            PublicMarketHttp mockVisionHttp = Mockito.mock(PublicMarketHttp.class);
+            long nowMs = System.currentTimeMillis();
+            String klinesJson = String.format(
+                    java.util.Locale.ROOT,
+                    "[[%d,\"64000\",\"64200\",\"63950\",\"64150\",\"100\",%d,\"6410000\",10,\"60\"],"
+                            + "[%d,\"64150\",\"64300\",\"64100\",\"64220\",\"40\",%d,\"2568000\",5,\"22\"]]",
+                    nowMs - 300_000L, nowMs - 1_000L,
+                    nowMs, nowMs + 240_000L
+            );
+            var primaryNode = objectMapper.readTree(klinesJson);
+            Mockito.when(mockPrimaryHttp.get(Mockito.anyString())).thenReturn(primaryNode);
+            MarketController controller = new MarketController(hub, false, mockPrimaryHttp, mockVisionHttp);
+
+            Map<String, Object> first = controller.getCandles("BTCUSDT", "5m", 120, null, null);
+            List<Map<String, Object>> bars = (List<Map<String, Object>>) first.get("bars");
+            assertThat(bars).hasSize(2);
+            assertThat(bars.get(0).get("closed")).isEqualTo(true);
+            assertThat(bars.get(1).get("closed")).isEqualTo(false);
+            verifyNoInteractions(mockVisionHttp);
+
+            // Exceed 2s short cache TTL, simulate primary upstream blip -> reuse <30s Perp cache instead of Spot mixing
+            Thread.sleep(2_100L);
+            Mockito.when(mockPrimaryHttp.get(Mockito.anyString())).thenThrow(new IllegalStateException("TIMEOUT"));
+            Map<String, Object> staleFallback = controller.getCandles("BTCUSDT", "5m", 120, null, null);
+            assertThat((List<Map<String, Object>>) staleFallback.get("bars")).hasSize(2);
+            verifyNoInteractions(mockVisionHttp);
+        } finally {
+            hub.shutdown();
+        }
+    }
 }

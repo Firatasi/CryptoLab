@@ -271,7 +271,7 @@ public class HttpMarketCoveragePort implements MarketCoveragePort {
 
     private static String horizonToInterval(int horizonSeconds) {
         return switch (horizonSeconds) {
-            case 60 -> "1m";
+            case 60 -> "5m";
             case 900 -> "15m";
             case 3600 -> "1h";
             case 86400 -> "4h";

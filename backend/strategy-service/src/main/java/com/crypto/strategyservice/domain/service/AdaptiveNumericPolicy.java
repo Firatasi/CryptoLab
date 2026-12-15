@@ -85,7 +85,7 @@ public final class AdaptiveNumericPolicy {
         if (spreadBps > 12.0 && (!"HIGH".equals(riskLevel) || spreadBps > 20.0)) {
             return new NumericPolicy.Outcome("WAIT", null, null, null, "WIDE_SPREAD_WAIT");
         }
-        boolean isV4 = reasons.contains("QUANT_MODEL_V4");
+        boolean isV4 = reasons.contains("QUANT_MODEL_V4") || reasons.contains("QUANT_MODEL_V5");
         if (reasons.contains("CHOPPY_REGIME") && (isV4 || !"HIGH".equals(riskLevel))) {
             return new NumericPolicy.Outcome("WAIT", null, null, null, "CHOPPY_MARKET_WAIT");
         }
@@ -101,11 +101,11 @@ public final class AdaptiveNumericPolicy {
         if (reasons.contains("HTF_COUNTER_TREND") && reasons.contains("ORDER_FLOW_DIVERGENCE")) {
             return new NumericPolicy.Outcome("WAIT", null, null, null, "COUNTER_TREND_FLOW_CONFLICT");
         }
-        if (isV4 && h > 60 && reasons.contains("HTF_COUNTER_TREND")
+        if (isV4 && h <= 3600 && reasons.contains("HTF_COUNTER_TREND")
                 && !(reasons.contains("TRIPLE_CONFLUENCE_CONFIRMED") && signalConfidence >= 0.66)) {
             return new NumericPolicy.Outcome("WAIT", null, null, null, "HTF_COUNTER_TREND_WAIT");
         }
-        if (reasons.contains("HTF_COUNTER_TREND") && h > 60 && !"HIGH".equals(riskLevel) && signalConfidence < 0.65) {
+        if (reasons.contains("HTF_COUNTER_TREND") && h <= 3600 && !"HIGH".equals(riskLevel) && signalConfidence < 0.65) {
             return new NumericPolicy.Outcome("WAIT", null, null, null, "HTF_COUNTER_TREND_WAIT");
         }
 
@@ -125,7 +125,11 @@ public final class AdaptiveNumericPolicy {
         }
         if (isV4 && summary.containsKey("barrierEvR")) {
             double barrierEvR = extractDouble(summary, "barrierEvR", 0.0);
-            if (barrierEvR < 0.02) {
+            boolean isV5 = reasons.contains("QUANT_MODEL_V5");
+            double minEvR = isV5
+                    ? extractDouble(summary, "minEvR", h <= 900 ? 0.05 : (h <= 3600 ? 0.025 : 0.02))
+                    : 0.02;
+            if (barrierEvR < minEvR) {
                 return new NumericPolicy.Outcome("WAIT", null, null, null, "NEGATIVE_NET_EXPECTANCY");
             }
         }
@@ -135,9 +139,9 @@ public final class AdaptiveNumericPolicy {
         double cost = Math.max(0.0, estimatedRoundTripCost);
         double minMove = isV4
                 ? switch (riskLevel) {
-                    case "LOW" -> h <= 60 ? Math.max(cost * 1.05, 0.00125) : Math.max(cost * 3.40, h <= 900 ? 0.0038 : 0.0050);
-                    case "HIGH" -> h <= 60 ? Math.max(cost * 0.45, 0.00055) : Math.max(cost * 2.20, h <= 900 ? 0.0024 : 0.0032);
-                    default -> h <= 60 ? Math.max(cost * 0.65, 0.00080) : Math.max(cost * 2.75, h <= 900 ? 0.0030 : 0.0040);
+                    case "LOW" -> h <= 60 ? Math.max(cost * 2.80, 0.0032) : Math.max(cost * 3.40, h <= 900 ? 0.0038 : 0.0050);
+                    case "HIGH" -> h <= 60 ? Math.max(cost * 1.50, 0.0018) : Math.max(cost * 2.20, h <= 900 ? 0.0024 : 0.0032);
+                    default -> h <= 60 ? Math.max(cost * 2.10, 0.0024) : Math.max(cost * 2.75, h <= 900 ? 0.0030 : 0.0040);
                 }
                 : switch (riskLevel) {
                     case "LOW" -> Math.max(cost * 2.10, h <= 60 ? 0.0009 : (h <= 900 ? 0.0014 : 0.0018));
@@ -194,7 +198,7 @@ public final class AdaptiveNumericPolicy {
         double signalConfidence = extractDouble(summary, "signalConfidence", 0.55);
         double efficiencyRatio = extractDouble(summary, "efficiencyRatio", 0.25);
         double volRegimeRatio = extractDouble(summary, "volRegimeRatio", 1.0);
-        boolean isV4 = reasons.contains("QUANT_MODEL_V4");
+        boolean isV4 = reasons.contains("QUANT_MODEL_V4") || reasons.contains("QUANT_MODEL_V5");
         int h = prediction.horizonSeconds();
         double cost = Math.max(0.0, estimatedRoundTripCost);
 
@@ -205,10 +209,11 @@ public final class AdaptiveNumericPolicy {
                 : atrFrac;
         double effVolFrac = Math.max(atrFrac, Math.min(modelVol * 0.65, 0.10));
 
+        boolean isV5 = reasons.contains("QUANT_MODEL_V5");
         double horizonMinSlPct = isV4
-                ? (h <= 60 ? 0.0036
-                : (h <= 900 ? 0.0048
-                : (h <= 3600 ? 0.0072
+                ? (h <= 60 ? (isV5 ? 0.0070 : 0.0060)
+                : (h <= 900 ? 0.0060
+                : (h <= 3600 ? 0.0080
                 : (h <= 86400 ? 0.0125 : 0.0220))))
                 : (h <= 60 ? 0.0032
                 : (h <= 900 ? 0.0050
@@ -216,11 +221,23 @@ public final class AdaptiveNumericPolicy {
                 : (h <= 86400 ? 0.0140 : 0.0240))));
 
         double slMult = isV4
-                ? switch (riskLevel) {
-                    case "LOW" -> 1.90;
-                    case "HIGH" -> 1.75;
-                    default -> 1.80;
-                }
+                ? (h <= 60
+                        ? switch (riskLevel) {
+                            case "LOW" -> isV5 ? 2.90 : 2.50;
+                            case "HIGH" -> isV5 ? 2.65 : 2.25;
+                            default -> isV5 ? 2.80 : 2.40;
+                        }
+                        : (h <= 3600
+                                ? switch (riskLevel) {
+                                    case "LOW" -> 2.10;
+                                    case "HIGH" -> 1.90;
+                                    default -> 2.00;
+                                }
+                                : switch (riskLevel) {
+                                    case "LOW" -> 1.90;
+                                    case "HIGH" -> 1.75;
+                                    default -> 1.80;
+                                }))
                 : switch (riskLevel) {
                     case "LOW" -> 2.00;
                     case "HIGH" -> 2.30;
@@ -233,15 +250,15 @@ public final class AdaptiveNumericPolicy {
 
         double tpDistPct;
         if (isV4) {
-            // Pozitif beklenti: komisyon maliyetini en az 4x asan minimum TP + TP > SL (R:R >= 1.55..2.30)
+            // Pozitif beklenti: komisyon maliyetini en az 4.2x asan minimum TP + TP > SL (R:R >= 1.50..2.25)
             double minNetTp = Math.max(
-                    cost * 4.00,
-                    h <= 60 ? 0.0046 : (h <= 900 ? 0.0060 : (h <= 3600 ? 0.0095 : (h <= 86400 ? 0.0175 : 0.0320)))
+                    cost * 4.20,
+                    h <= 60 ? (isV5 ? 0.0105 : 0.0075) : (h <= 900 ? 0.0085 : (h <= 3600 ? 0.0115 : (h <= 86400 ? 0.0185 : 0.0320)))
             );
             double baseRr = switch (riskLevel) {
-                case "LOW" -> 1.65;
-                case "HIGH" -> 1.85;
-                default -> 1.72;
+                case "LOW" -> h <= 900 ? 1.50 : 1.65;
+                case "HIGH" -> h <= 900 ? 1.65 : 1.85;
+                default -> h <= 900 ? 1.55 : 1.72;
             };
             double rrBoost = 0.24 * clamp((signalConfidence - 0.56) / 0.34, 0.0, 1.0)
                     + 0.14 * clamp(efficiencyRatio, 0.0, 1.0);
@@ -415,7 +432,7 @@ public final class AdaptiveNumericPolicy {
                 : Map.of();
 
         String tfLabel = switch (horizonSeconds) {
-            case 60 -> "1 Dakika";
+            case 60 -> "1 Dakika (5dk Takip)";
             case 900 -> "15 Dakika";
             case 3600 -> "1 Saat";
             case 86400 -> "4 Saat / Günlük";

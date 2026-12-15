@@ -128,24 +128,24 @@ function buildWaitCandidateProposal(params: {
   const slMult = riskLevel === 'LOW' ? 1.55 : riskLevel === 'HIGH' ? 1.85 : 1.7;
   const minSlPct =
     analysis.horizonSeconds <= 60
-      ? 0.0032
+      ? 0.007
       : analysis.horizonSeconds <= 900
-        ? 0.0048
+        ? 0.006
         : analysis.horizonSeconds <= 3600
-          ? 0.0072
+          ? 0.008
           : analysis.horizonSeconds <= 86400
             ? 0.0125
             : 0.022;
   const slDistPct = Math.min(0.085, Math.max(minSlPct, atrFrac * slMult));
   const minTpPct =
     analysis.horizonSeconds <= 60
-      ? 0.0042
+      ? 0.0105
       : analysis.horizonSeconds <= 900
-        ? 0.0056
+        ? 0.0085
         : analysis.horizonSeconds <= 3600
-          ? 0.009
+          ? 0.0115
           : analysis.horizonSeconds <= 86400
-            ? 0.017
+            ? 0.0185
             : 0.032;
   const rrRatio = riskLevel === 'LOW' ? 1.65 : riskLevel === 'HIGH' ? 1.8 : 1.7;
   const tpDistPct = Math.min(0.22, Math.max(minTpPct, slDistPct * rrRatio));
@@ -758,18 +758,25 @@ export function AnalysisPage() {
 
               <FieldGroup label="Tahmin Ufku (Zaman Dilimi)">
                 {(id) => (
-                  <SelectInput
-                    id={id}
-                    value={String(horizonSeconds)}
-                    onChange={(e) =>
-                      setHorizonSeconds(Number(e.target.value) as HorizonSeconds)
-                    }
-                  >
-                    <option value="60">1 Dakika</option>
-                    <option value="900">15 Dakika</option>
-                    <option value="3600">1 Saat</option>
-                    <option value="86400">1 Gün</option>
-                  </SelectInput>
+                  <div className="space-y-1">
+                    <SelectInput
+                      id={id}
+                      value={String(horizonSeconds)}
+                      onChange={(e) =>
+                        setHorizonSeconds(Number(e.target.value) as HorizonSeconds)
+                      }
+                    >
+                      <option value="60">1 Dakika</option>
+                      <option value="900">15 Dakika</option>
+                      <option value="3600">1 Saat</option>
+                      <option value="86400">1 Gün</option>
+                    </SelectInput>
+                    {horizonSeconds === 60 && (
+                      <p className="text-[11px] text-[#737373]">
+                        1 Dakika seçimi gürültüyü elemek için 5 dakikalık piyasa yapısı, 15dk/1s üst trend ve kapalı 1dk teyit ile analiz edilir.
+                      </p>
+                    )}
+                  </div>
                 )}
               </FieldGroup>
 

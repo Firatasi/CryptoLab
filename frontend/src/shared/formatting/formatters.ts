@@ -173,6 +173,7 @@ export function pnlToneClass(value: DecimalString | number | null | undefined): 
 const REASON_CODE_LABELS: Record<string, string> = {
   QUANT_MODEL_V3: 'Çoklu Zaman Dilimi Kantitatif Model (v3)',
   QUANT_MODEL_V4: 'Çoklu Rejim GBDT & Üçlü Bariyer Modeli (v4)',
+  QUANT_MODEL_V5: 'Çok Zaman Dilimli Simetrik EV & Emir Akışı Modeli (v5)',
   QUANT_ADAPTIVE_POLICY: 'Dinamik Risk & Kaldıraç Politikası',
   HTF_TREND_CONFIRMED: 'Üst Zaman Dilimi Trend Teyidi',
   HTF_COUNTER_TREND: 'Üst Zaman Dilimi Karşı Trend Riski',

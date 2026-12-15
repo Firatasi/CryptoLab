@@ -53,7 +53,7 @@ class BundleRegistry:
                 if artifact_hash:
                     raw = self.artifact_store.read(artifact_hash)
                     fmt = json.loads(raw).get("format")
-                    if fmt in ("quant-horizon-v3", "quant-horizon-v4"):
+                    if fmt in ("quant-horizon-v3", "quant-horizon-v4", "quant-horizon-v5"):
                         loaded_models[h] = QuantHorizonModel(raw, expected_hash=artifact_hash)
                     else:
                         loaded_models[h] = NumericModel(raw, expected_hash=artifact_hash)
