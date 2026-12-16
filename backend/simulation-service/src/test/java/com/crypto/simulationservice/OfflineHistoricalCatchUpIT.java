@@ -70,8 +70,8 @@ class OfflineHistoricalCatchUpIT {
                 VALUES (?, ?, 'SUBMIT', '{}'::jsonb, 'FILLED', NULL, now(), now())
                 """, cmdId, sessionId);
         jdbc.update("""
-                INSERT INTO orders(id, session_id, command_id, instrument_id, side, type, q, limit_price, reserved_amount, status, version, created_at, updated_at)
-                VALUES (?, ?, ?, ?, 'LONG', 'LIMIT', 100, 2.0, 2000, 'NEW', 1, now(), now())
+                INSERT INTO orders(id, session_id, command_id, instrument_id, side, type, q, limit_price, reserved_amount, reduce_only, status, version, created_at, updated_at)
+                VALUES (?, ?, ?, ?, 'LONG', 'LIMIT', 100, 2.0, 2000, false, 'NEW', 1, now(), now())
                 """, UUID.randomUUID(), sessionId, cmdId, wifId);
 
         Jwt jwt = Jwt.withTokenValue("test-jwt").header("alg", "none").subject(ownerId.toString()).build();
@@ -82,6 +82,8 @@ class OfflineHistoricalCatchUpIT {
                 .findFirst()
                 .orElseThrow();
         assertEquals("0", wallet.get("realizedPnl"));
+        assertEquals(0, new BigDecimal("8000").compareTo(new BigDecimal((String) wallet.get("availableBalance"))));
+        assertEquals(0, new BigDecimal("2000").compareTo(new BigDecimal((String) wallet.get("reservedBalance"))));
         assertEquals(0, new BigDecimal("10000").compareTo(new BigDecimal((String) wallet.get("equity"))));
 
         // Çevrimdışı kapanan 15 dakikalık pozisyon işlem geçmişine ve bakiyeye işlenir

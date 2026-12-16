@@ -217,7 +217,7 @@ export function LandingPage() {
         </div>
       </section>
 
-      {/* Canlı Binance TradingView Grafik ve Piyasa Genel Bakış Terminali */}
+      {/* Canlı Binance Grafik ve Piyasa Genel Bakış Terminali */}
       <div id="terminal" className="scroll-mt-16">
         <BinanceMarketTerminal />
       </div>
@@ -544,9 +544,16 @@ export function LandingPage() {
             <div className="space-y-2 md:col-span-5">
               <Link
                 to="/"
-                className="inline-block font-handwriting text-2xl font-bold tracking-normal text-white transition-opacity hover:opacity-85"
+                className="inline-flex items-center gap-2.5 text-white transition-opacity hover:opacity-85"
               >
-                CryptoLab
+                <img
+                  src="/favicon-cl.svg?v=3"
+                  alt="CryptoLab cL logosu"
+                  className="h-8 w-8 shrink-0"
+                />
+                <span className="font-handwriting text-2xl font-bold tracking-normal">
+                  CryptoLab
+                </span>
               </Link>
               <p className="max-w-md text-xs leading-relaxed text-[#a3a3a3]">
                 Sanal USDT bakiyesi üzerinde çift taraflı muhasebe defteri, sunucu imzalı emir

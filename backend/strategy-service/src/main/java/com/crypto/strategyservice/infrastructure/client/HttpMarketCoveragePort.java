@@ -84,7 +84,7 @@ public class HttpMarketCoveragePort implements MarketCoveragePort {
         Instant effectiveAsOf = asOf != null ? asOf : clock.instant();
 
         BigDecimal refPrice = fetchQuotePrice(symbolOrId);
-        List<BigDecimal[]> bars = fetchClosedOhlc(symbolOrId, interval, 120);
+        List<BigDecimal[]> bars = fetchClosedOhlc(symbolOrId, interval, 200);
 
         if (refPrice == null && !bars.isEmpty()) {
             refPrice = bars.get(bars.size() - 1)[2];
@@ -151,9 +151,16 @@ public class HttpMarketCoveragePort implements MarketCoveragePort {
                     String sym = item.path("symbol").asText(null);
                     int maxLev = item.path("maxLeverage").asInt(50);
                     if (rawId != null && !rawId.isBlank() && sym != null && !sym.isBlank()) {
-                        UUID id = UUID.fromString(rawId.trim());
-                        uuidToSymbol.put(id, sym.trim().toUpperCase());
-                        instrumentMaxLeverage.put(id, Math.max(1, maxLev));
+                        String upperSym = sym.trim().toUpperCase();
+                        UUID derivedId = stableUuid(upperSym);
+                        uuidToSymbol.put(derivedId, upperSym);
+                        instrumentMaxLeverage.put(derivedId, Math.max(1, maxLev));
+                        try {
+                            UUID parsedId = UUID.fromString(rawId.trim());
+                            uuidToSymbol.put(parsedId, upperSym);
+                            instrumentMaxLeverage.put(parsedId, Math.max(1, maxLev));
+                        } catch (IllegalArgumentException ignored) {
+                        }
                     }
                 }
             }
@@ -264,7 +271,7 @@ public class HttpMarketCoveragePort implements MarketCoveragePort {
 
     private static String horizonToInterval(int horizonSeconds) {
         return switch (horizonSeconds) {
-            case 60 -> "1m";
+            case 60 -> "5m";
             case 900 -> "15m";
             case 3600 -> "1h";
             case 86400 -> "4h";

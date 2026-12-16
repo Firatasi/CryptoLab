@@ -564,5 +564,79 @@ class StrategyFlowTest {
                         UUID.fromString("88888888-8888-4888-8888-888888888888")
                 )
         );
+
+        // quant-horizon-v5 (horizon=60 -> 5dk yapi): counter-trend ve zayif EV engellenmeli, gecerli kurulum 0.70%/1.05% tabanina uymali
+        PredictionResult v5H60Counter = new PredictionResult(
+                REQUEST_ID,
+                PredictionResult.Quality.READY,
+                List.of("QUANT_MODEL_V5", "HTF_COUNTER_TREND"),
+                BUNDLE_ID,
+                "features-quant-v5",
+                SCHEMA_HASH,
+                SNAPSHOT_ID,
+                AS_OF,
+                60,
+                0.0045,
+                0.0040,
+                "walkforward-sym-ev-v5-h60",
+                Map.of("signalConfidence", 0.65, "barrierEvR", 0.08, "minEvR", 0.05, "efficiencyRatio", 0.35, "regime", "MEAN_REVERSION"),
+                3
+        );
+        var v5CounterWait = AdaptiveNumericPolicy.evaluateAdaptive(
+                v5H60Counter, null, new BigDecimal("64000"), new BigDecimal("140"), 1.0, 0.0012, "MEDIUM", 20, 100
+        );
+        assertEquals("WAIT", v5CounterWait.action());
+        assertEquals("HTF_COUNTER_TREND_WAIT", v5CounterWait.reason());
+        String waitV5Summary = AdaptiveNumericPolicy.buildWaitSummary(
+                v5H60Counter, "HTF_COUNTER_TREND_WAIT", 60, new BigDecimal("64000"), new BigDecimal("140"), "MEDIUM"
+        );
+        assertTrue(waitV5Summary.contains("1 Dakika (5dk Takip)"));
+
+        PredictionResult v5H60WeakEv = new PredictionResult(
+                REQUEST_ID,
+                PredictionResult.Quality.READY,
+                List.of("QUANT_MODEL_V5", "HTF_TREND_CONFIRMED"),
+                BUNDLE_ID,
+                "features-quant-v5",
+                SCHEMA_HASH,
+                SNAPSHOT_ID,
+                AS_OF,
+                60,
+                0.0040,
+                0.0038,
+                "walkforward-sym-ev-v5-h60",
+                Map.of("signalConfidence", 0.66, "barrierEvR", 0.03, "minEvR", 0.05, "efficiencyRatio", 0.38, "regime", "TREND_UP"),
+                3
+        );
+        var v5WeakEvWait = AdaptiveNumericPolicy.evaluateAdaptive(
+                v5H60WeakEv, null, new BigDecimal("64000"), new BigDecimal("140"), 1.0, 0.0012, "MEDIUM", 20, 100
+        );
+        assertEquals("WAIT", v5WeakEvWait.action());
+        assertEquals("NEGATIVE_NET_EXPECTANCY", v5WeakEvWait.reason());
+
+        PredictionResult v5H60Ready = new PredictionResult(
+                REQUEST_ID,
+                PredictionResult.Quality.READY,
+                List.of("QUANT_MODEL_V5", "HTF_TREND_CONFIRMED", "ORDER_FLOW_CONFIRMED"),
+                BUNDLE_ID,
+                "features-quant-v5",
+                SCHEMA_HASH,
+                SNAPSHOT_ID,
+                AS_OF,
+                60,
+                0.0052,
+                0.0042,
+                "walkforward-sym-ev-v5-h60",
+                Map.of("signalConfidence", 0.72, "barrierEvR", 0.09, "minEvR", 0.05, "efficiencyRatio", 0.45, "volRegimeRatio", 1.1, "regime", "TREND_UP"),
+                3
+        );
+        var v5ReadyOutcome = AdaptiveNumericPolicy.evaluateAdaptive(
+                v5H60Ready, null, new BigDecimal("64000"), new BigDecimal("130"), 1.0, 0.0012, "MEDIUM", 20, 100
+        );
+        assertEquals("LONG", v5ReadyOutcome.action());
+        double v5SlPct = (64000.0 - v5ReadyOutcome.stopLoss().doubleValue()) / 64000.0;
+        double v5TpPct = (v5ReadyOutcome.takeProfit().doubleValue() - 64000.0) / 64000.0;
+        assertTrue(v5SlPct >= 0.00699, "V5 h=60 SL floor must stay >= 0.70%");
+        assertTrue(v5TpPct >= 0.01049, "V5 h=60 TP floor must stay >= 1.05%");
     }
 }

@@ -553,6 +553,14 @@ class OfflineHistoricalCatchUpUnitTest {
                         throw new IllegalStateException(ex);
                     }
                 }
+            } else if (sql.contains("FROM positions p")) {
+                for (PositionFixture pos : openPositions) {
+                    try {
+                        rch.processRow(positionResultSet(pos));
+                    } catch (SQLException ex) {
+                        throw new IllegalStateException(ex);
+                    }
+                }
             }
         }
 

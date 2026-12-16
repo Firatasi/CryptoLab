@@ -466,8 +466,11 @@ export function OrderTicket({
       setStage('RESULT');
       void queryClient.invalidateQueries({ queryKey: queryKeys.trading.positions(sessionId) });
       void queryClient.invalidateQueries({ queryKey: queryKeys.trading.openOrders(sessionId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.trading.closedTrades(sessionId) });
       void queryClient.invalidateQueries({ queryKey: queryKeys.sessions.detail(sessionId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.sessions.all });
       void queryClient.invalidateQueries({ queryKey: queryKeys.account.summary(sessionId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.account.tradesRoot });
       onOrderSettled?.(cmd);
     }
   }, [commandQuery.data, onOrderSettled, queryClient, sessionId, stage]);

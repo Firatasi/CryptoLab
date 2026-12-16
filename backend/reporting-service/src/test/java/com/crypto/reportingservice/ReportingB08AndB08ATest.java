@@ -209,5 +209,46 @@ class ReportingB08AndB08ATest {
                 () -> accountQueries.queryTradeHistory(ownerB, null, page1.nextCursor(), 1));
         assertEquals(400, ex400.getStatusCode().value());
     }
+
+    @Test
+    void tradeHistorySortsByClosedAtDescAndCursorHandlesSameMillisecondMicroseconds() {
+        UUID owner = UUID.randomUUID();
+        UUID sessionId = UUID.randomUUID();
+        db.update("INSERT INTO session_owners(session_id, owner_id, mode, currency) VALUES (?, ?, 'LIVE_PAPER', 'USDT')",
+                sessionId, owner);
+        Instant base = Instant.parse("2026-12-10T10:00:00Z");
+        db.update("INSERT INTO projection_checkpoints(session_id, last_sequence, as_of) VALUES (?, 1, ?)",
+                sessionId, Timestamp.from(base));
+
+        // 1 günlük açılıp yeni kapanan pozisyon, daha geç açılıp önce kapanandan ÜSTTE görünmeli
+        // ve aynı milisaniye içindeki mikrosaniye farkı imzalı cursor tarafından atlanmamalı
+        UUID olderOpenedClosedLast = UUID.randomUUID();
+        UUID newerOpenedClosedEarlierSameMsA = UUID.randomUUID();
+        UUID newerOpenedClosedEarlierSameMsB = UUID.randomUUID();
+
+        db.update("""
+                INSERT INTO trade_summaries(position_id, session_id, instrument_id, symbol, side, status, opened_at, closed_at, gross, fees, funding, liquidation_fees, insurance)
+                VALUES (?, ?, ?, 'BTCUSDT', 'LONG', 'CLOSED', ?, ?, 25, 1.5, 0, 0, 0),
+                       (?, ?, ?, 'ETHUSDT', 'SHORT', 'CLOSED', ?, ?, 12, 1.0, 0, 0, 0),
+                       (?, ?, ?, 'SOLUSDT', 'LONG', 'CLOSED', ?, ?, 8, 0.5, 0, 0, 0)
+                """,
+                olderOpenedClosedLast, sessionId, UUID.randomUUID(),
+                Timestamp.from(base.minusSeconds(3600)), Timestamp.from(base.plusSeconds(60)),
+                newerOpenedClosedEarlierSameMsA, sessionId, UUID.randomUUID(),
+                Timestamp.from(base.minusSeconds(300)), Timestamp.from(base.plusNanos(500_000)),
+                newerOpenedClosedEarlierSameMsB, sessionId, UUID.randomUUID(),
+                Timestamp.from(base.minusSeconds(200)), Timestamp.from(base.plusNanos(200_000)));
+
+        var p1 = accountQueries.queryTradeHistory(owner, sessionId, null, 2);
+        assertEquals(2, p1.items().size());
+        assertEquals(olderOpenedClosedLast, p1.items().get(0).positionId());
+        assertEquals(newerOpenedClosedEarlierSameMsA, p1.items().get(1).positionId());
+        assertNotNull(p1.nextCursor());
+
+        var p2 = accountQueries.queryTradeHistory(owner, sessionId, p1.nextCursor(), 2);
+        assertEquals(1, p2.items().size());
+        assertEquals(newerOpenedClosedEarlierSameMsB, p2.items().get(0).positionId());
+        assertNull(p2.nextCursor());
+    }
 }
 

@@ -369,7 +369,7 @@ public class AnalysisWorker {
     ) {
         if (useLegacyPolicy
                 || !"QUANT_ADAPTIVE_POLICY".equals(outcome.reason())
-                || horizonSeconds < 900
+                || horizonSeconds < 60
                 || referencePrice == null || referencePrice.signum() <= 0
                 || verifiedAtr == null || verifiedAtr.signum() <= 0
                 || outcome.stopLoss() == null || outcome.takeProfit() == null) {

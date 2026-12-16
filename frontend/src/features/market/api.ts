@@ -84,6 +84,8 @@ export const marketApi = {
       instrumentId: string;
       interval: CandleInterval;
       limit?: number;
+      startTime?: number;
+      endTime?: number;
     },
     signal?: AbortSignal
   ): Promise<CandleSeriesResponse> {
@@ -92,6 +94,8 @@ export const marketApi = {
       interval: params.interval,
       limit: String(params.limit ?? 120),
     });
+    if (params.startTime !== undefined) qs.set('startTime', String(params.startTime));
+    if (params.endTime !== undefined) qs.set('endTime', String(params.endTime));
     return apiRequest<CandleSeriesResponse>(`/market/candles?${qs.toString()}`, {
       method: 'GET',
       signal,

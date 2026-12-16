@@ -1,6 +1,11 @@
-import type { MouseEvent } from 'react';
+import { useMemo, type MouseEvent } from 'react';
+import { useQuery } from '@tanstack/react-query';
 import { Link, NavLink, Outlet, useLocation, useNavigate, useParams } from 'react-router-dom';
+import { Moon, Sun } from 'lucide-react';
 import { useAuth } from '@/features/auth/AuthContext';
+import { useTheme } from '@/features/theme/ThemeContext';
+import { sessionsApi } from '@/features/sessions/api';
+import { queryKeys } from '@/shared/api/queryKeys';
 import { loadPersistedJobs } from '@/shared/storage/jobPersistence';
 import { SimulationDisclaimerBar } from '@/shared/ui/Feedback';
 
@@ -13,17 +18,28 @@ function isUuid(val?: string | null): val is string {
 
 export function AppShell() {
   const { user, status, hasRole, hasAuthority, logout } = useAuth();
+  const { isDark, toggleTheme } = useTheme();
   const { sessionId } = useParams<{ sessionId?: string }>();
   const navigate = useNavigate();
   const location = useLocation();
 
-  const persistedSessionId = loadPersistedJobs(user?.id).activeSessionId;
-  const activeSessionId = isUuid(sessionId)
-    ? sessionId
-    : isUuid(persistedSessionId)
-      ? persistedSessionId
-      : FALLBACK_SESSION_UUID;
   const isAuthenticated = status === 'AUTHENTICATED';
+  const persistedSessionId = loadPersistedJobs(user?.id).activeSessionId;
+
+  const sessionsListQuery = useQuery({
+    queryKey: queryKeys.sessions.all,
+    queryFn: ({ signal }) => sessionsApi.list(signal),
+    enabled: isAuthenticated && !isUuid(sessionId) && !isUuid(persistedSessionId),
+    staleTime: 15_000,
+  });
+
+  const activeSessionId = useMemo(() => {
+    if (isUuid(sessionId)) return sessionId;
+    if (isUuid(persistedSessionId)) return persistedSessionId;
+    const list = sessionsListQuery.data?.items ?? [];
+    const preferred = list.find((s) => s.status === 'RUNNING') ?? list[0];
+    return preferred?.id ?? FALLBACK_SESSION_UUID;
+  }, [persistedSessionId, sessionId, sessionsListQuery.data]);
   const isTrainerOrAdmin = hasRole('TRAINER', 'ADMIN');
   const isAdmin = hasRole('ADMIN');
   const canPublish = hasAuthority('MODEL_PUBLISH');
@@ -81,8 +97,27 @@ export function AppShell() {
     }
   };
 
+  const themeToggleControl = (
+    <button
+      type="button"
+      data-testid="theme-toggle-btn"
+      onClick={toggleTheme}
+      aria-label={isDark ? 'Aydınlık moda geç' : 'Karanlık moda geç'}
+      aria-pressed={isDark}
+      title={isDark ? 'Açık Modu Aç' : 'Koyu Modu Aç'}
+      className="inline-flex items-center gap-1.5 rounded-full border border-white/20 bg-[#1a1d24] px-3 py-1.5 text-xs font-medium text-white transition-colors hover:border-white/45 hover:bg-[#262a33]"
+    >
+      {isDark ? (
+        <Sun className="h-3.5 w-3.5 text-amber-300" aria-hidden="true" />
+      ) : (
+        <Moon className="h-3.5 w-3.5 text-neutral-300" aria-hidden="true" />
+      )}
+      <span>{isDark ? 'Açık' : 'Koyu'}</span>
+    </button>
+  );
+
   return (
-    <div className="min-h-screen flex flex-col bg-[#ffffff] text-[#0a0a0a]">
+    <div className="min-h-screen flex flex-col bg-[#ffffff] text-[#0a0a0a] transition-colors">
       <SimulationDisclaimerBar apiMode={apiMode} />
 
       <header className="sticky top-0 z-30 border-b border-[#262626] bg-[#0a0a0a] text-white">
@@ -90,22 +125,29 @@ export function AppShell() {
           <div className="flex shrink-0 items-center">
             <Link
               to="/"
-              className="group relative flex items-center font-handwriting text-2xl font-bold tracking-normal text-white transition-transform duration-200 hover:scale-105"
+              className="group flex items-center gap-2.5 font-handwriting text-2xl font-bold tracking-normal text-white transition-transform duration-200 hover:scale-105"
             >
-              <span>CryptoLab</span>
-              <svg
-                aria-hidden="true"
-                viewBox="0 0 120 12"
-                className="pointer-events-none absolute -bottom-1 left-0 h-2.5 w-full stroke-white/80 transition-all duration-300 group-hover:stroke-white"
-                fill="none"
-              >
-                <path
-                  d="M2,8 Q38,2 76,7 T118,5"
-                  strokeWidth="1.8"
-                  strokeLinecap="round"
-                  className=" [stroke-dasharray:130] [stroke-dashoffset:0] group-hover:animate-[signature-flourish_0.6s_ease-out_forwards]"
-                />
-              </svg>
+              <img
+                src="/favicon-cl.svg?v=3"
+                alt="CryptoLab cL logosu"
+                className="h-8 w-8 shrink-0"
+              />
+              <span className="relative inline-flex items-center">
+                <span>CryptoLab</span>
+                <svg
+                  aria-hidden="true"
+                  viewBox="0 0 120 12"
+                  className="pointer-events-none absolute -bottom-1 left-0 h-2.5 w-full stroke-white/80 transition-all duration-300 group-hover:stroke-white"
+                  fill="none"
+                >
+                  <path
+                    d="M2,8 Q38,2 76,7 T118,5"
+                    strokeWidth="1.8"
+                    strokeLinecap="round"
+                    className=" [stroke-dasharray:130] [stroke-dashoffset:0] group-hover:animate-[signature-flourish_0.6s_ease-out_forwards]"
+                  />
+                </svg>
+              </span>
             </Link>
           </div>
 
@@ -143,7 +185,7 @@ export function AppShell() {
               ))}
           </nav>
 
-          <div className="flex shrink-0 items-center justify-end gap-3">
+          <div className="flex shrink-0 items-center justify-end gap-2.5">
             {isAuthenticated && user ? (
               <>
                 <div className="hidden items-center gap-2 sm:flex">
@@ -173,9 +215,10 @@ export function AppShell() {
                 >
                   Çıkış
                 </button>
+                {themeToggleControl}
               </>
             ) : (
-              <div className="flex items-center gap-3">
+              <div className="flex items-center gap-2.5">
                 <Link
                   to="/login"
                   className="px-3 py-1.5 text-xs font-normal text-[#a3a3a3] transition-colors hover:text-white"
@@ -188,6 +231,7 @@ export function AppShell() {
                 >
                   Kayıt Ol
                 </Link>
+                {themeToggleControl}
               </div>
             )}
           </div>

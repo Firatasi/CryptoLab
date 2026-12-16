@@ -103,7 +103,7 @@ class ModelService:
         pinned = self.registry.get(request.modelBundleId)
         bundle = pinned.bundle
 
-        if bundle.featureVersion in ("features-quant-v3", "features-quant-v4"):
+        if bundle.featureVersion in ("features-quant-v3", "features-quant-v4", "features-quant-v5"):
             return self._predict_quant(request, pinned, start)
 
         if (
@@ -208,19 +208,22 @@ class ModelService:
         from app.features.quant import (
             QUANT_FEATURE_VERSION,
             QUANT_FEATURE_VERSION_V3,
+            QUANT_FEATURE_VERSION_V4,
             QUANT_SCHEMA_HASH,
             QUANT_SCHEMA_HASH_V3,
+            QUANT_SCHEMA_HASH_V4,
             build_quant_features,
         )
 
         bundle = pinned.bundle
-        expected_schema = (
-            QUANT_SCHEMA_HASH_V3
-            if bundle.featureVersion == QUANT_FEATURE_VERSION_V3
-            else QUANT_SCHEMA_HASH
-        )
+        if bundle.featureVersion == QUANT_FEATURE_VERSION_V3:
+            expected_schema = QUANT_SCHEMA_HASH_V3
+        elif bundle.featureVersion == QUANT_FEATURE_VERSION_V4:
+            expected_schema = QUANT_SCHEMA_HASH_V4
+        else:
+            expected_schema = QUANT_SCHEMA_HASH
         if (
-            bundle.featureVersion not in (QUANT_FEATURE_VERSION, QUANT_FEATURE_VERSION_V3)
+            bundle.featureVersion not in (QUANT_FEATURE_VERSION, QUANT_FEATURE_VERSION_V4, QUANT_FEATURE_VERSION_V3)
             or request.featureVersion != bundle.featureVersion
             or bundle.featureSchemaHash != expected_schema
         ):
@@ -236,7 +239,11 @@ class ModelService:
             )
             primary_bars = q_in["primary_bars"]
             context_bars = q_in.get("context_bars", [])
+            macro_bars = q_in.get("macro_bars", [])
             funding_rate = float(q_in.get("funding_rate", 0.0))
+            spread_bps = float(q_in.get("spread_bps", 0.0))
+            micro_1m_shock_z = float(q_in.get("micro_1m_shock_z", 0.0) or 0.0)
+            micro_1m_flow = float(q_in.get("micro_1m_flow", 0.0) or 0.0)
             content_hash = str(q_in["content_hash"])
             symbol = str(q_in.get("symbol", ""))
         else:
@@ -251,7 +258,11 @@ class ModelService:
                 primary_bars = res
                 content_hash = self.datasets.dataset_hash(request.marketDatasetId)
             context_bars = []
+            macro_bars = []
             funding_rate = 0.0
+            spread_bps = 0.0
+            micro_1m_shock_z = 0.0
+            micro_1m_flow = 0.0
             symbol = ""
 
         f = build_quant_features(
@@ -263,11 +274,17 @@ class ModelService:
             context_bars=context_bars,
             funding_rate=funding_rate,
             feature_version=bundle.featureVersion,
+            macro_bars=macro_bars,
         )
 
         summary = dict(f.summary)
         if symbol:
             summary["symbol"] = symbol
+        if spread_bps > 0.0:
+            summary["spreadBps"] = round(spread_bps, 2)
+        if micro_1m_shock_z != 0.0 or micro_1m_flow != 0.0:
+            summary["micro1mShockZ"] = round(micro_1m_shock_z, 4)
+            summary["micro1mFlow"] = round(micro_1m_flow, 4)
 
         quality = f.quality
         reasons = list(f.reason_codes)

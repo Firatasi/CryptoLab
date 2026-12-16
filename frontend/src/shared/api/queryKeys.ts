@@ -16,6 +16,7 @@ export const queryKeys = {
   trading: {
     positions: (sessionId: string) => ['sim', 'positions', sessionId] as const,
     openOrders: (sessionId: string) => ['sim', 'orders', sessionId] as const,
+    closedTrades: (sessionId: string) => ['sim', 'closedTrades', sessionId] as const,
     command: (commandId: string) => ['sim', 'command', commandId] as const,
   },
   strategy: {
@@ -26,6 +27,8 @@ export const queryKeys = {
   },
   account: {
     summary: (sessionId: string | null) => ['account', 'summary', sessionId ?? 'ALL'] as const,
+    tradesRoot: ['account', 'trades'] as const,
+    tradesPrefix: (sessionId: string | null) => ['account', 'trades', sessionId ?? 'ALL'] as const,
     trades: (sessionId: string | null, cursor: string | null, limit: number) =>
       ['account', 'trades', sessionId ?? 'ALL', cursor ?? '', limit] as const,
   },

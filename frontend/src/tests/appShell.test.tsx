@@ -28,6 +28,10 @@ describe('AppShell kullanıcı başlık çubuğu', () => {
     renderShell('/sessions');
 
     const banner = await waitFor(() => screen.getByRole('banner'));
+    const brandLink = within(banner).getByRole('link', { name: /CryptoLab/i });
+    const brandLogo = within(brandLink).getByAltText('CryptoLab cL logosu');
+    expect(brandLogo).toHaveAttribute('src', '/favicon-cl.svg?v=3');
+    expect(brandLink.firstElementChild).toBe(brandLogo);
     expect(await within(banner).findByText('Sanal Yatırımcı')).toBeInTheDocument();
     expect(within(banner).getByRole('link', { name: 'Ayarlar' })).toBeInTheDocument();
     expect(within(banner).getByTestId('header-logout-btn')).toBeInTheDocument();

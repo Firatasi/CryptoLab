@@ -701,8 +701,27 @@ export const handlers = [
   }),
 
   http.get('/api/v1/sim/commands/:commandId', ({ params }) => {
+    const cid = String(params.commandId);
+    if (cid === 'cmd-pos-close-1') {
+      return HttpResponse.json({
+        commandId: cid,
+        sessionId: 'sess-1',
+        positionId: 'pos-1',
+        symbol: 'BTCUSDT',
+        side: 'LONG',
+        status: 'FILLED',
+        reason: 'MANUAL_CLOSE',
+        fillPrice: '64250.00',
+        filledQuantity: '0.1',
+        feeCharged: '2.57',
+        grossPnl: '125.00',
+        realizedPnl: '120.00',
+        partial: false,
+        updatedAt: '2026-11-06T14:31:01Z',
+      } satisfies CommandStatusView);
+    }
     return HttpResponse.json({
-      commandId: String(params.commandId),
+      commandId: cid,
       sessionId: 'sess-1',
       orderId: 'ord-101',
       positionId: 'pos-1',
@@ -713,6 +732,26 @@ export const handlers = [
 
   http.get('/api/v1/sim/orders', () => {
     return HttpResponse.json({ items: [] });
+  }),
+
+  http.get('/api/v1/sim/closed-trades', ({ request }) => {
+    const sid = new URL(request.url).searchParams.get('sessionId') ?? 'sess-1';
+    return HttpResponse.json({
+      sessionId: sid,
+      currency: 'USDT',
+      items: [],
+      summary: {
+        closedCount: 0,
+        winCount: 0,
+        lossCount: 0,
+        realizedPnl: '0',
+        totalFees: '0',
+        signedFunding: '0',
+        liquidationFees: '0',
+        netRealizedPnl: '0',
+      },
+      asOf: '2026-11-06T14:31:00Z',
+    });
   }),
 
   http.get('/api/v1/sim/positions', () => {

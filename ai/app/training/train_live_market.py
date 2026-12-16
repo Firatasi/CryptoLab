@@ -1,8 +1,8 @@
-"""Offline training & evaluation pipeline for CryptoLab quant-horizon-v4 models.
+"""Offline training & evaluation pipeline for CryptoLab quant-horizon-v5 models.
 
 Strictly offline: imports sklearn/numpy/httpx; serving modules never import this module.
 Fetches paginated multi-month USD-M Futures klines (including aggressive takerBuyVolume)
-across a 12-symbol panel, builds strictly causal 20-factor features via app.features.quant,
+across a 13-symbol panel, builds strictly causal 27-factor features via app.features.quant,
 computes forward return + Triple-Barrier (TP-before-SL net of 12bps fees) targets,
 applies global UTC temporal + purged + unseen-asset splits (A03), tunes HistGradientBoosting
 + Platt calibration + Ridge strictly on train/validation, verifies pure-Python tree parity (A01),
@@ -53,12 +53,12 @@ SEEN_SYMBOLS: tuple[str, ...] = (
     "LINKUSDT",
     "SUIUSDT",
 )
-UNSEEN_SYMBOLS: tuple[str, ...] = ("DOTUSDT", "LTCUSDT")
+UNSEEN_SYMBOLS: tuple[str, ...] = ("DOTUSDT", "LTCUSDT", "NEARUSDT")
 ALL_HORIZONS: tuple[int, ...] = (60, 900, 3600, 86400, 604800)
 
 INTERVAL_FETCH_DEPTHS: dict[str, int] = {
-    "1m": 4500,   # ~3.1 days
-    "15m": 6000,  # ~62.5 days (~2.1 months)
+    "5m": 18000,  # ~62.5 days (~2.1 months)
+    "15m": 7500,  # ~78.1 days (~2.6 months)
     "1h": 6000,   # ~250 days (~8.3 months)
     "4h": 3500,   # ~583 days (~19.4 months)
     "1d": 1500,   # ~4.1 years
@@ -69,28 +69,49 @@ BINANCE_FAPI_FUNDING = "https://fapi.binance.com/fapi/v1/fundingRate"
 LOCAL_MARKET_DATA_URL = "http://127.0.0.1:8082"
 
 ESTIMATED_ROUND_TRIP_FEE_LOG = 0.0012  # ~12 bps round-trip taker + slippage
-TRIPLE_BARRIER_TP_ATR = 2.80
-TRIPLE_BARRIER_SL_ATR = 1.65
+TRIPLE_BARRIER_TP_ATR = 3.20
+TRIPLE_BARRIER_SL_ATR = 2.00
+HORIZON_SL_ATR: dict[int, float] = {
+    60: 2.80,
+    900: 2.00,
+    3600: 2.00,
+    86400: 1.80,
+    604800: 1.80,
+}
+HORIZON_TP_ATR: dict[int, float] = {
+    60: 4.20,
+    900: 3.00,
+    3600: 3.20,
+    86400: 3.24,
+    604800: 3.30,
+}
 TRIPLE_BARRIER_MAX_HOLD_BARS: dict[int, int] = {
-    60: 24,
-    900: 18,
-    3600: 18,
-    86400: 16,
-    604800: 14,
+    60: 36,
+    900: 24,
+    3600: 20,
+    86400: 18,
+    604800: 16,
 }
 HORIZON_MIN_SL_PCT: dict[int, float] = {
-    60: 0.0028,
-    900: 0.0045,
-    3600: 0.0070,
+    60: 0.0070,
+    900: 0.0060,
+    3600: 0.0080,
     86400: 0.0125,
     604800: 0.0220,
 }
 HORIZON_TRAIN_STRIDE: dict[int, int] = {
-    60: 3,
-    900: 2,
+    60: 4,
+    900: 3,
     3600: 2,
     86400: 1,
     604800: 1,
+}
+HORIZON_MIN_EV_R: dict[int, float] = {
+    60: 0.05,
+    900: 0.05,
+    3600: 0.025,
+    86400: 0.02,
+    604800: 0.02,
 }
 INVARIANT_REGIME_FEATURES: frozenset[str] = frozenset(
     {"efficiency_ratio_14", "vol_regime_ratio", "volume_z_20", "range_compression_z"}
@@ -110,6 +131,34 @@ class BarrierMeta:
 
 def _clip(val: float, low: float, high: float) -> float:
     return max(low, min(high, val))
+
+
+def _get_json_with_retry(
+    http: httpx.Client,
+    url: str,
+    params: dict[str, Any],
+    attempts: int = 5,
+) -> Any:
+    import time
+
+    last_err: Exception | None = None
+    for idx in range(attempts):
+        try:
+            resp = http.get(url, params=params)
+            if resp.status_code in (418, 429) or resp.status_code >= 500:
+                retry_after = float(resp.headers.get("Retry-After", "0") or "0")
+                delay = max(retry_after, min(8.0, 0.8 * (2**idx)))
+                time.sleep(delay)
+                continue
+            resp.raise_for_status()
+            return resp.json()
+        except Exception as err:
+            last_err = err
+            if idx + 1 < attempts:
+                time.sleep(min(8.0, 0.8 * (2**idx)))
+    if last_err is not None:
+        raise last_err
+    return []
 
 
 def _utc_from_ms(ms: int) -> datetime:
@@ -138,9 +187,7 @@ def _fetch_binance_klines(
             params: dict[str, Any] = {"symbol": symbol, "interval": interval, "limit": max(batch_limit, 200)}
             if end_time_ms is not None:
                 params["endTime"] = end_time_ms
-            resp = http.get(BINANCE_FAPI_KLINES, params=params)
-            resp.raise_for_status()
-            batch = resp.json()
+            batch = _get_json_with_retry(http, BINANCE_FAPI_KLINES, params)
             if not batch:
                 break
             added = 0
@@ -152,8 +199,10 @@ def _fetch_binance_klines(
                     added += 1
             oldest_open_ms = int(batch[0][0])
             end_time_ms = oldest_open_ms - 1
-            if len(batch) < 1500 or added == 0:
+            if len(batch) < max(batch_limit, 200) or added == 0:
                 break
+            import time as _time
+            _time.sleep(0.05)
     finally:
         if own_client:
             http.close()
@@ -218,9 +267,7 @@ def _fetch_binance_funding(
             params: dict[str, Any] = {"symbol": symbol, "limit": 1000}
             if end_ms is not None:
                 params["endTime"] = end_ms
-            resp = http.get(BINANCE_FAPI_FUNDING, params=params)
-            resp.raise_for_status()
-            batch = resp.json()
+            batch = _get_json_with_retry(http, BINANCE_FAPI_FUNDING, params)
             if not batch:
                 break
             for item in batch:
@@ -295,10 +342,10 @@ def load_candles(
     target_limit = limit or INTERVAL_FETCH_DEPTHS.get(interval, 1500)
     try:
         bars = _fetch_binance_klines(symbol, interval, limit=target_limit, client=client)
-        if len(bars) >= 150:
+        if len(bars) >= 60:
             return bars
-    except Exception:
-        pass
+    except Exception as exc:
+        print(f"[fetch-warn] {symbol} {interval} Binance fetch failed ({exc}), trying local fallback", flush=True)
     return _fetch_local_klines(symbol, interval, limit=min(target_limit, 300))
 
 
@@ -318,12 +365,13 @@ def _simulate_side_barrier(
     atr_pct: float,
     is_long: bool,
     min_sl_pct: float = 0.0018,
+    sl_atr_mult: float = TRIPLE_BARRIER_SL_ATR,
+    tp_atr_mult: float = TRIPLE_BARRIER_TP_ATR,
 ) -> tuple[int, float]:
     """Evaluates Triple-Barrier outcome with pessimistic SL-first intrabar tie-break and 12bps fee."""
-    is_short_horizon = min_sl_pct <= 0.0030
-    sl_atr_mult = 1.50 if is_short_horizon else TRIPLE_BARRIER_SL_ATR
     sl_frac = max(sl_atr_mult * atr_pct, min_sl_pct)
-    tp_frac = max(1.68 * sl_frac, 3.80 * ESTIMATED_ROUND_TRIP_FEE_LOG)
+    tp_r_target = tp_atr_mult / max(sl_atr_mult, 1e-6)
+    tp_frac = max(tp_r_target * sl_frac, 4.00 * ESTIMATED_ROUND_TRIP_FEE_LOG)
     tp_r = tp_frac / sl_frac
     fee_r = ESTIMATED_ROUND_TRIP_FEE_LOG / sl_frac
 
@@ -366,8 +414,11 @@ def _build_horizon_panel_rows(
     cfg = HORIZON_TIMEFRAMES[horizon]
     p_int = cfg["primary_interval"]
     c_int = cfg["context_interval"]
+    m_int = cfg.get("macro_interval", c_int)
     max_hold = TRIPLE_BARRIER_MAX_HOLD_BARS.get(horizon, 12)
     min_sl_pct = HORIZON_MIN_SL_PCT.get(horizon, 0.0040)
+    sl_atr = HORIZON_SL_ATR.get(horizon, TRIPLE_BARRIER_SL_ATR)
+    tp_atr = HORIZON_TP_ATR.get(horizon, TRIPLE_BARRIER_TP_ATR)
     stride = HORIZON_TRAIN_STRIDE.get(horizon, 1)
     samples: list[Sample] = []
     meta_map: dict[tuple[str, datetime], BarrierMeta] = {}
@@ -379,11 +430,13 @@ def _build_horizon_panel_rows(
             continue
         context = _dedup_bars(symbol_bars.get((sym, c_int), [])) if c_int != p_int else []
         ctx_times = [b.close_time for b in context]
+        macro = _dedup_bars(symbol_bars.get((sym, m_int), [])) if (m_int != c_int and m_int != p_int) else []
+        macro_times = [b.close_time for b in macro]
         fund_times, fund_vals = (funding_history or {}).get(sym, ([], []))
         prices = {b.close_time: b.close for b in primary}
         dataset_hash = f"offline:{sym}:{p_int}"
 
-        label_horizon_seconds = horizon if horizon <= 60 else int(cfg["primary_seconds"]) * int(cfg["target_bars"])
+        label_horizon_seconds = int(cfg["primary_seconds"]) * int(cfg["target_bars"])
         limit_idx = len(primary) - max_hold
         for i in range(65, limit_idx, stride):
             as_of = primary[i].close_time
@@ -405,6 +458,12 @@ def _build_horizon_panel_rows(
             else:
                 win_context = None
 
+            if macro:
+                m_idx = bisect_right(macro_times, as_of)
+                win_macro = macro[max(0, m_idx - 85) : m_idx]
+            else:
+                win_macro = None
+
             if fund_times:
                 f_idx = bisect_right(fund_times, as_of)
                 cur_funding = fund_vals[f_idx - 1] if f_idx > 0 else 0.0
@@ -419,6 +478,7 @@ def _build_horizon_panel_rows(
                 dataset_hash=dataset_hash,
                 context_bars=win_context,
                 funding_rate=cur_funding,
+                macro_bars=win_macro,
             )
             if snap.quality != "READY":
                 continue
@@ -429,10 +489,10 @@ def _build_horizon_panel_rows(
             z_target = _clip(y_ret / horizon_vol, -1.8, 1.8)
 
             y_long_win, r_long = _simulate_side_barrier(
-                future_bars, entry_px, atr_pct, is_long=True, min_sl_pct=min_sl_pct
+                future_bars, entry_px, atr_pct, is_long=True, min_sl_pct=min_sl_pct, sl_atr_mult=sl_atr, tp_atr_mult=tp_atr
             )
             y_short_win, r_short = _simulate_side_barrier(
-                future_bars, entry_px, atr_pct, is_long=False, min_sl_pct=min_sl_pct
+                future_bars, entry_px, atr_pct, is_long=False, min_sl_pct=min_sl_pct, sl_atr_mult=sl_atr, tp_atr_mult=tp_atr
             )
 
             samples.append(
@@ -492,6 +552,13 @@ def _domain_bounds(train_x: np.ndarray) -> tuple[list[float], list[float]]:
         "liquidity_sweep_score": (-3.0, 3.0),
         "range_compression_z": (-2.5, 2.5),
         "body_wick_imbalance": (-1.5, 1.5),
+        "range_pos_48": (-1.0, 1.0),
+        "range_pos_120": (-1.0, 1.0),
+        "ctx_rsi_centered": (-2.0, 2.0),
+        "ctx_macro_z": (-4.0, 4.0),
+        "macro_trend_z": (-4.0, 4.0),
+        "macro_rsi_centered": (-2.0, 2.0),
+        "pullback_div": (-2.0, 2.0),
     }
     return_floors: dict[str, float] = {
         "ret_1": 0.18,
@@ -651,42 +718,67 @@ def _fit_validated_logistic_head(
 
 
 def _fit_validated_gbdt_classifier(
-    x_train: np.ndarray,
-    y_train: np.ndarray,
-    x_val: np.ndarray,
-    y_val: np.ndarray,
-) -> tuple[HistGradientBoostingClassifier, dict[str, Any]]:
-    min_leaf = max(15, min(90, len(x_train) // 45))
+    x_fit: np.ndarray,
+    y_fit: np.ndarray,
+    x_calib: np.ndarray,
+    y_calib: np.ndarray,
+) -> tuple[HistGradientBoostingClassifier, dict[str, Any], dict[str, Any]]:
+    """Trains regularized Triple-Barrier GBDT classifier and selects by rank-order separation + Brier."""
+    min_leaf = max(80, min(220, len(x_fit) // 50))
     candidates = [
-        {"max_iter": 60, "learning_rate": 0.05, "max_depth": 3, "max_leaf_nodes": 9, "l2_regularization": 8.0},
-        {"max_iter": 80, "learning_rate": 0.04, "max_depth": 3, "max_leaf_nodes": 11, "l2_regularization": 22.0},
+        {"max_iter": 75, "learning_rate": 0.03, "max_depth": 2, "max_leaf_nodes": 4, "l2_regularization": 80.0},
+        {"max_iter": 75, "learning_rate": 0.03, "max_depth": 2, "max_leaf_nodes": 5, "l2_regularization": 65.0},
+        {"max_iter": 90, "learning_rate": 0.03, "max_depth": 3, "max_leaf_nodes": 7, "l2_regularization": 40.0},
     ]
-    best_brier = float("inf")
+    best_score = -float("inf")
     best_clf: HistGradientBoostingClassifier | None = None
     best_platt: list[float] = [1.0, 0.0]
+    best_cfg: dict[str, Any] = candidates[1]
 
+    y_mean = float(np.mean(y_calib))
+    y_centered = y_calib - y_mean
+    y_std = max(float(np.std(y_calib)), 1e-6)
     for cfg in candidates:
         clf = HistGradientBoostingClassifier(
             min_samples_leaf=min_leaf,
             early_stopping=False,
             random_state=42,
             **cfg,
-        ).fit(x_train, y_train)
+        ).fit(x_fit, y_fit)
         exported_raw = _export_gbdt(clf)
-        val_logits = np.asarray([eval_gbdt_raw(exported_raw, row) for row in x_val.tolist()], dtype=np.float64)
-        platt = _fit_platt_scaler(val_logits, y_val)
+        cal_logits = np.asarray([eval_gbdt_raw(exported_raw, row) for row in x_calib.tolist()], dtype=np.float64)
+        l_std = float(np.std(cal_logits))
+        if l_std < 1e-4:
+            continue
+        platt = _fit_platt_scaler(cal_logits, y_calib)
         probs = np.asarray(
-            [1.0 / (1.0 + math.exp(-_clip(platt[0] * lg + platt[1], -20.0, 20.0))) for lg in val_logits],
+            [1.0 / (1.0 + math.exp(-_clip(platt[0] * lg + platt[1], -20.0, 20.0))) for lg in cal_logits],
             dtype=np.float64,
         )
-        brier = float(np.mean((probs - y_val) ** 2))
-        if brier < best_brier:
-            best_brier = brier
+        brier = float(np.mean((probs - y_calib) ** 2))
+        corr = float(np.mean(((cal_logits - np.mean(cal_logits)) / l_std) * (y_centered / y_std)))
+        # Favor predictive rank separation while keeping calibrated probability error bounded
+        score = corr - 0.5 * brier
+        if score > best_score:
+            best_score = score
             best_clf = clf
             best_platt = platt
+            best_cfg = dict(cfg)
 
-    assert best_clf is not None
-    return best_clf, _export_gbdt(best_clf, platt=best_platt)
+    if best_clf is None:
+        best_cfg = dict(candidates[1])
+        best_clf = HistGradientBoostingClassifier(
+            min_samples_leaf=min_leaf,
+            early_stopping=False,
+            random_state=42,
+            **best_cfg,
+        ).fit(x_fit, y_fit)
+        exported_raw = _export_gbdt(best_clf)
+        cal_logits = np.asarray([eval_gbdt_raw(exported_raw, row) for row in x_calib.tolist()], dtype=np.float64)
+        best_platt = _fit_platt_scaler(cal_logits, y_calib)
+    best_cfg["min_samples_leaf"] = min_leaf
+    best_cfg["platt"] = best_platt
+    return best_clf, _export_gbdt(best_clf, platt=best_platt), best_cfg
 
 
 def _evaluate_quant_strategy(
@@ -723,16 +815,45 @@ def _evaluate_quant_strategy(
         conf = float(res["summaryExtras"]["signalConfidence"])
         ev_r = float(res["summaryExtras"].get("barrierEvR", 0.0))
         codes = set(res["reasonCodes"])
-        htf_ok = True if horizon > 3600 else ("HTF_TREND_CONFIRMED" in codes or "TRIPLE_CONFLUENCE_CONFIRMED" in codes)
+        min_conf = 0.58 if horizon <= 60 else 0.60
+        min_ev = float((artifact.get("barrierConfig") or {}).get("minEvR", HORIZON_MIN_EV_R.get(horizon, 0.02)))
+        min_move = (
+            max(ESTIMATED_ROUND_TRIP_FEE_LOG * 2.10, 0.0024)
+            if horizon <= 60
+            else max(ESTIMATED_ROUND_TRIP_FEE_LOG * 2.75, 0.0030 if horizon <= 900 else 0.0040)
+        )
+        abs_move = abs(math.expm1(pred_ret))
+        htf_ok = (
+            True
+            if horizon > 3600
+            else (
+                "HTF_TREND_CONFIRMED" in codes
+                or ("TRIPLE_CONFLUENCE_CONFIRMED" in codes and conf >= 0.66)
+                or (
+                    artifact.get("format") == "quant-horizon-v5"
+                    and "HTF_COUNTER_TREND" not in codes
+                    and ev_r >= 0.025
+                )
+            )
+        )
+        htf_blocked = (
+            ("HTF_COUNTER_TREND" in codes and "ORDER_FLOW_DIVERGENCE" in codes)
+            or (
+                horizon <= 3600
+                and "HTF_COUNTER_TREND" in codes
+                and not ("TRIPLE_CONFLUENCE_CONFIRMED" in codes and conf >= 0.66)
+            )
+        )
         if (
-            conf >= 0.60
-            and ev_r >= 0.02
+            conf >= min_conf
+            and ev_r >= min_ev
+            and abs_move >= min_move
             and htf_ok
             and "LOW_CONFIDENCE" not in codes
             and "CHOPPY_REGIME" not in codes
             and "VOLATILITY_REGIME_UNSAFE" not in codes
             and "MEAN_REVERSION_EXHAUSTION" not in codes
-            and "HTF_COUNTER_TREND" not in codes
+            and not htf_blocked
         ):
             pred_sign = 1.0 if pred_ret >= 0.0 else -1.0
             realized = pred_sign * s.y
@@ -823,42 +944,58 @@ def train_horizon_model(
 
     x_train = np.asarray([s.x for s in train_s], dtype=np.float64)
     y_train = np.asarray([s.y for s in train_s], dtype=np.float64)
-    z_train = np.asarray([meta_map[(s.family, s.decision_time)].z_target for s in train_s], dtype=np.float64)
-    r_diff_train = np.asarray(
-        [meta_map[(s.family, s.decision_time)].r_long_realized - meta_map[(s.family, s.decision_time)].r_short_realized for s in train_s],
+    r_long_train = np.asarray(
+        [meta_map[(s.family, s.decision_time)].r_long_realized for s in train_s],
         dtype=np.float64,
+    )
+    r_short_train = np.asarray(
+        [meta_map[(s.family, s.decision_time)].r_short_realized for s in train_s],
+        dtype=np.float64,
+    )
+    w_long_train = np.asarray(
+        [meta_map[(s.family, s.decision_time)].y_long_win for s in train_s],
+        dtype=np.int32,
+    )
+    w_short_train = np.asarray(
+        [meta_map[(s.family, s.decision_time)].y_short_win for s in train_s],
+        dtype=np.int32,
     )
 
     x_val = np.asarray([s.x for s in val_s], dtype=np.float64)
-    y_val = np.asarray([s.y for s in val_s], dtype=np.float64)
-    z_val = np.asarray([meta_map[(s.family, s.decision_time)].z_target for s in val_s], dtype=np.float64)
-    r_diff_val = np.asarray(
-        [meta_map[(s.family, s.decision_time)].r_long_realized - meta_map[(s.family, s.decision_time)].r_short_realized for s in val_s],
+    r_long_val = np.asarray(
+        [meta_map[(s.family, s.decision_time)].r_long_realized for s in val_s],
+        dtype=np.float64,
+    )
+    r_short_val = np.asarray(
+        [meta_map[(s.family, s.decision_time)].r_short_realized for s in val_s],
         dtype=np.float64,
     )
 
-    # Antisymmetric mirror augmentation eliminates bull-market LONG drift while preserving invariant regimes
+    # Antisymmetric mirror augmentation eliminates bull/bear market drift while keeping invariant regimes
     signs = _asym_mirror_signs()
     x_aug = np.vstack([x_train, x_train * signs])
-    y_aug = np.concatenate([y_train, -y_train])
-    z_aug = np.concatenate([z_train, -z_train])
-    r_diff_aug = np.concatenate([np.clip(r_diff_train, -2.5, 2.5), -np.clip(r_diff_train, -2.5, 2.5)])
-    y_bin_aug = np.concatenate([(y_train > 0.0).astype(np.int32), (y_train < 0.0).astype(np.int32)])
-    y_bin_val = (y_val > 0.0).astype(np.int32)
+    r_side_aug = np.concatenate([np.clip(r_long_train, -2.5, 2.5), np.clip(r_short_train, -2.5, 2.5)])
+    w_side_aug = np.concatenate([w_long_train, w_short_train])
 
-    # 1. Fit L2 Ridge return baseline strictly on mirror-augmented train, select alpha on validation
-    best_alpha = 400.0
+    x_val_aug = np.vstack([x_val, x_val * signs])
+    r_side_val = np.concatenate([np.clip(r_long_val, -2.5, 2.5), np.clip(r_short_val, -2.5, 2.5)])
+    w_long_val = np.asarray([meta_map[(s.family, s.decision_time)].y_long_win for s in val_s], dtype=np.int32)
+    w_short_val = np.asarray([meta_map[(s.family, s.decision_time)].y_short_win for s in val_s], dtype=np.int32)
+    w_side_val = np.concatenate([w_long_val, w_short_val])
+
+    # 1. Fit L2 Ridge symmetric EV regressor strictly on train, select alpha on validation R MSE
+    best_alpha = 3000.0
     best_val_mae = float("inf")
     best_pipe: Pipeline | None = None
-    for alpha in (120.0, 400.0, 1500.0, 5000.0):
+    for alpha in (1500.0, 3000.0, 5000.0, 8000.0):
         pipe = Pipeline(
             [
                 ("scale", StandardScaler()),
                 ("model", Ridge(alpha=alpha, random_state=42)),
             ]
-        ).fit(x_aug, y_aug)
-        val_pred = pipe.predict(x_val)
-        val_mae = float(np.abs(y_val - val_pred).mean())
+        ).fit(x_aug, r_side_aug)
+        val_pred = pipe.predict(x_val_aug)
+        val_mae = float(np.abs(r_side_val - val_pred).mean())
         if val_mae < best_val_mae:
             best_val_mae = val_mae
             best_alpha = alpha
@@ -868,71 +1005,149 @@ def train_horizon_model(
     scaler: StandardScaler = best_pipe.named_steps["scale"]
     ridge: Ridge = best_pipe.named_steps["model"]
 
-    # 2. Fit outlier-resistant symmetric GBDT edge + Triple-Barrier diff GBDT + logistic directional head
-    gbdt_reg, gbdt_reg_cfg = _fit_validated_gbdt_regressor(x_aug, z_aug, x_val, z_val)
-    exported_edge = _export_gbdt(gbdt_reg)
+    # 2. Fit symmetric linear win-prob head on side outcomes
+    best_c = 0.01
+    best_logloss = float("inf")
+    logit_pipe: Pipeline | None = None
+    for c_val in (0.003, 0.005, 0.015):
+        cand = Pipeline(
+            [
+                ("scale", StandardScaler()),
+                ("clf", LogisticRegression(C=c_val, max_iter=400, random_state=42)),
+            ]
+        ).fit(x_aug, w_side_aug)
+        probs = np.clip(cand.predict_proba(x_val_aug)[:, 1], 1e-6, 1.0 - 1e-6)
+        ll = -float(np.mean(w_side_val * np.log(probs) + (1 - w_side_val) * np.log(1.0 - probs)))
+        if ll < best_logloss:
+            best_logloss = ll
+            best_c = c_val
+            logit_pipe = cand
+    assert logit_pipe is not None
+    l_sc: StandardScaler = logit_pipe.named_steps["scale"]
+    l_clf: LogisticRegression = logit_pipe.named_steps["clf"]
+    exported_logit = {
+        "c": best_c,
+        "mean": [round(float(m), 8) for m in l_sc.mean_],
+        "scale": [round(float(max(s, 1e-6)), 8) for s in l_sc.scale_],
+        "coef": [round(float(w), 8) for w in l_clf.coef_[0]],
+        "intercept": round(float(l_clf.intercept_[0]), 8),
+    }
 
-    gbdt_bar, gbdt_bar_cfg = _fit_validated_gbdt_regressor(x_aug, r_diff_aug, x_val, np.clip(r_diff_val, -2.5, 2.5))
-    exported_barrier_diff = _export_gbdt(gbdt_bar)
-
-    logit_pipe, exported_logit, best_c = _fit_validated_logistic_head(x_aug, y_bin_aug, x_val, y_bin_val)
-
-    # 3. Verify pure-Python stdlib tree parity against sklearn (< 1e-5 tolerance) for BOTH ensembles
-    check_rows = x_val[: min(64, len(x_val))]
-    sk_edge = gbdt_reg.predict(check_rows)
-    py_edge = np.asarray([eval_gbdt_raw(exported_edge, r) for r in check_rows.tolist()], dtype=np.float64)
-    if float(np.max(np.abs(sk_edge - py_edge))) > 1e-5:
-        raise RuntimeError(f"TREE_PARITY_FAILED edge horizon={horizon}")
-
-    sk_bar = gbdt_bar.predict(check_rows)
-    py_bar = np.asarray([eval_gbdt_raw(exported_barrier_diff, r) for r in check_rows.tolist()], dtype=np.float64)
-    if float(np.max(np.abs(sk_bar - py_bar))) > 1e-5:
-        raise RuntimeError(f"TREE_PARITY_FAILED barrierDiff horizon={horizon}")
-
-    # 4. Compute scale-invariant validation stds & select clean convex ensemble weight preset on validation
-    v_edge = gbdt_reg.predict(x_val)
-    v_bar = gbdt_bar.predict(x_val)
-    v_lin = logit_pipe.decision_function(x_val)
-    edge_std = max(float(np.std(v_edge)), 1e-4)
-    barrier_std = max(float(np.std(v_bar)), 1e-4)
-    linear_std = max(float(np.std(v_lin)), 1e-4)
-
-    zn_e = np.clip(v_edge / edge_std, -3.0, 3.0)
-    zn_b = np.clip(v_bar / barrier_std, -3.0, 3.0)
-    zn_l = np.clip(v_lin / linear_std, -3.0, 3.0)
-    best_weights = [0.35, 0.35, 0.30]
-    best_w_score = -float("inf")
-    for w_cand in ([0.35, 0.35, 0.30], [0.25, 0.35, 0.40], [0.20, 0.30, 0.50]):
-        comb = w_cand[0] * zn_e + w_cand[1] * zn_b + w_cand[2] * zn_l
-        dir_sign = np.where(comb >= 0.0, 1.0, -1.0)
-        act = ((zn_e * dir_sign) > 0.02).astype(int) + ((zn_b * dir_sign) > 0.02).astype(int) + ((zn_l * dir_sign) > 0.02).astype(int)
-        opp = ((zn_e * dir_sign) < -0.05).astype(int) + ((zn_b * dir_sign) < -0.05).astype(int) + ((zn_l * dir_sign) < -0.05).astype(int)
-        agree = (act >= 2) & (opp == 0) & (np.abs(comb) >= 0.42)
-        if int(np.sum(agree)) < 25:
+    # 3. Fit symmetric GBDT EV regressor + calibrated symmetric win classifier
+    min_leaf_r = max(80, min(220, len(train_s) // 50))
+    ev_reg_cands = [
+        {"loss": "squared_error", "max_iter": 75, "learning_rate": 0.03, "max_depth": 2, "max_leaf_nodes": 4, "l2_regularization": 80.0},
+        {"loss": "squared_error", "max_iter": 75, "learning_rate": 0.03, "max_depth": 2, "max_leaf_nodes": 5, "l2_regularization": 65.0},
+        {"loss": "squared_error", "max_iter": 90, "learning_rate": 0.03, "max_depth": 3, "max_leaf_nodes": 7, "l2_regularization": 40.0},
+    ]
+    best_ev_reg: HistGradientBoostingRegressor | None = None
+    best_ev_cfg: dict[str, Any] = ev_reg_cands[1]
+    best_ev_score = -float("inf")
+    val_r_std = max(float(np.std(r_side_val)), 1e-6)
+    val_r_mean = float(np.mean(r_side_val))
+    for cfg in ev_reg_cands:
+        reg = HistGradientBoostingRegressor(
+            min_samples_leaf=min_leaf_r,
+            early_stopping=False,
+            random_state=42,
+            **cfg,
+        ).fit(x_aug, r_side_aug)
+        preds = reg.predict(x_val_aug)
+        p_std = float(np.std(preds))
+        if p_std < 0.015:
             continue
-        dir_hit = float(np.mean(np.sign(comb[agree]) == np.sign(y_val[agree])))
-        all_hit = float(np.mean(np.sign(comb) == np.sign(y_val)))
-        w_score = 0.65 * dir_hit + 0.35 * all_hit
-        if w_score > best_w_score:
-            best_w_score = w_score
-            best_weights = w_cand
+        corr = float(np.mean(((preds - np.mean(preds)) / p_std) * ((r_side_val - val_r_mean) / val_r_std)))
+        mse = float(np.mean((r_side_val - preds) ** 2))
+        score = corr - 0.15 * mse
+        if score > best_ev_score:
+            best_ev_score = score
+            best_ev_reg = reg
+            best_ev_cfg = dict(cfg)
+    if best_ev_reg is None:
+        best_ev_reg = HistGradientBoostingRegressor(
+            min_samples_leaf=min_leaf_r,
+            early_stopping=False,
+            random_state=42,
+            **ev_reg_cands[1],
+        ).fit(x_aug, r_side_aug)
+        best_ev_cfg = dict(ev_reg_cands[1])
+    best_ev_cfg["min_samples_leaf"] = min_leaf_r
+    exported_ev_reg = _export_gbdt(best_ev_reg)
+
+    # Select GBDT win-classifier hyperparams on purged internal split, then refit on full x_aug with [1.0, 0.0] logit preservation
+    train_times = sorted(s.decision_time for s in train_s)
+    calib_start = train_times[int(len(train_times) * 0.78)]
+    fit_sub = [s for s in train_s if s.label_end < calib_start]
+    cal_sub = [s for s in train_s if s.decision_time >= calib_start]
+    if len(fit_sub) < 120 or len(cal_sub) < 40:
+        fit_sub = train_s[: int(len(train_s) * 0.78)]
+        cal_sub = train_s[int(len(train_s) * 0.78) :]
+
+    xf_base = np.asarray([s.x for s in fit_sub], dtype=np.float64)
+    xf_aug = np.vstack([xf_base, xf_base * signs])
+    wf_aug = np.concatenate(
+        [
+            np.asarray([meta_map[(s.family, s.decision_time)].y_long_win for s in fit_sub], dtype=np.int32),
+            np.asarray([meta_map[(s.family, s.decision_time)].y_short_win for s in fit_sub], dtype=np.int32),
+        ]
+    )
+    xc_base = np.asarray([s.x for s in cal_sub], dtype=np.float64)
+    xc_aug = np.vstack([xc_base, xc_base * signs])
+    wc_aug = np.concatenate(
+        [
+            np.asarray([meta_map[(s.family, s.decision_time)].y_long_win for s in cal_sub], dtype=np.int32),
+            np.asarray([meta_map[(s.family, s.decision_time)].y_short_win for s in cal_sub], dtype=np.int32),
+        ]
+    )
+
+    _, _, gbdt_sym_cfg = _fit_validated_gbdt_classifier(
+        xf_aug, wf_aug, xc_aug, wc_aug
+    )
+    min_leaf_sym = max(80, min(220, len(train_s) // 50))
+    sym_fit_params = {k: v for k, v in gbdt_sym_cfg.items() if k not in ("platt", "min_samples_leaf")}
+    gbdt_sym_clf = HistGradientBoostingClassifier(
+        min_samples_leaf=min_leaf_sym,
+        early_stopping=False,
+        random_state=42,
+        **sym_fit_params,
+    ).fit(x_aug, w_side_aug)
+    gbdt_sym_cfg["min_samples_leaf"] = min_leaf_sym
+    gbdt_sym_cfg["platt"] = [1.0, 0.0]
+    exported_sym_win = _export_gbdt(gbdt_sym_clf, platt=[1.0, 0.0])
+
+    # 4. Verify pure-Python stdlib tree parity against sklearn (< 1e-5 tolerance)
+    check_rows = x_val[: min(64, len(x_val))]
+    sk_ev = best_ev_reg.predict(check_rows)
+    py_ev = np.asarray([eval_gbdt_raw(exported_ev_reg, r) for r in check_rows.tolist()], dtype=np.float64)
+    if float(np.max(np.abs(sk_ev - py_ev))) > 1e-5:
+        raise RuntimeError(f"TREE_PARITY_FAILED evReg horizon={horizon}")
+
+    exp_sym_no_platt = {k: v for k, v in exported_sym_win.items() if k != "platt"}
+    sk_sym_p = gbdt_sym_clf.predict_proba(check_rows)[:, 1]
+    py_sym_p = np.asarray([eval_gbdt_prob(exp_sym_no_platt, r) for r in check_rows.tolist()], dtype=np.float64)
+    if float(np.max(np.abs(sk_sym_p - py_sym_p))) > 1e-5:
+        raise RuntimeError(f"TREE_PARITY_FAILED symWin horizon={horizon}")
 
     mean_list = [round(float(m), 8) for m in scaler.mean_]
     scale_list = [round(float(max(s, 1e-6)), 8) for s in scaler.scale_]
     coef_list = [round(float(c), 8) for c in ridge.coef_]
     intercept_val = round(float(ridge.intercept_), 8)
     label_std = float(np.std(y_train))
-    residual_std = float(np.std(y_train - best_pipe.predict(x_train)))
+    residual_std = float(np.std(r_side_aug - best_pipe.predict(x_aug)))
     prep_hash = digest({"mean": mean_list, "scale": scale_list})
     d_min, d_max = _domain_bounds(x_train)
 
     med_atr = float(np.median([meta_map[(s.family, s.decision_time)].atr_pct for s in train_s]))
-    min_sl_pct = HORIZON_MIN_SL_PCT.get(horizon, 0.0040)
-    med_sl = max(TRIPLE_BARRIER_SL_ATR * med_atr, min_sl_pct)
-    fee_r_est = round(_clip(ESTIMATED_ROUND_TRIP_FEE_LOG / max(med_sl, 0.0018), 0.02, 0.50), 4)
+    min_sl_pct = HORIZON_MIN_SL_PCT.get(horizon, 0.0060)
+    sl_atr = HORIZON_SL_ATR.get(horizon, TRIPLE_BARRIER_SL_ATR)
+    tp_atr = HORIZON_TP_ATR.get(horizon, TRIPLE_BARRIER_TP_ATR)
+    med_sl = max(sl_atr * med_atr, min_sl_pct)
+    fee_denom = min_sl_pct if horizon <= 3600 else med_sl
+    fee_r_est = round(_clip(ESTIMATED_ROUND_TRIP_FEE_LOG / max(fee_denom, 0.0020), 0.02, 0.50), 4)
+    min_ev_r = HORIZON_MIN_EV_R.get(horizon, 0.02)
 
-    artifact = {
-        "format": "quant-horizon-v4",
+    base_artifact = {
+        "format": "quant-horizon-v5",
         "featureVersion": QUANT_FEATURE_VERSION,
         "featureNames": list(QUANT_FEATURE_NAMES),
         "featureSchemaHash": QUANT_SCHEMA_HASH,
@@ -940,39 +1155,59 @@ def train_horizon_model(
         "horizonSeconds": int(horizon),
         "primaryInterval": HORIZON_TIMEFRAMES[horizon]["primary_interval"],
         "contextInterval": HORIZON_TIMEFRAMES[horizon]["context_interval"],
+        "macroInterval": HORIZON_TIMEFRAMES[horizon].get("macro_interval", HORIZON_TIMEFRAMES[horizon]["context_interval"]),
         "ridgeAlpha": best_alpha,
         "logisticC": best_c,
-        "ensembleBlend": 0.70,
-        "ensembleWeights": best_weights,
-        "ensembleScales": {
-            "edgeStd": round(edge_std, 8),
-            "barrierStd": round(barrier_std, 8),
-            "linearStd": round(linear_std, 8),
-        },
+        "treeBlend": 0.50 if horizon <= 3600 else 0.70,
+        "mirrorSigns": [round(float(s), 1) for s in signs],
         "barrierConfig": {
-            "tpAtr": TRIPLE_BARRIER_TP_ATR,
-            "slAtr": TRIPLE_BARRIER_SL_ATR,
+            "tpAtr": tp_atr,
+            "slAtr": sl_atr,
             "minSlPct": min_sl_pct,
-            "maxHoldBars": TRIPLE_BARRIER_MAX_HOLD_BARS.get(horizon, 12),
+            "maxHoldBars": TRIPLE_BARRIER_MAX_HOLD_BARS.get(horizon, 16),
             "feeR": fee_r_est,
+            "minEvR": min_ev_r,
         },
-        "gbdtConfig": gbdt_reg_cfg,
-        "gbdtBarrierConfig": gbdt_bar_cfg,
+        "gbdtEvConfig": best_ev_cfg,
+        "gbdtSymWinConfig": gbdt_sym_cfg,
         "mean": mean_list,
         "scale": scale_list,
         "coef": coef_list,
         "intercept": intercept_val,
-        "gbdtEdge": exported_edge,
-        "gbdtBarrierDiff": exported_barrier_diff,
+        "gbdtEvReg": exported_ev_reg,
+        "gbdtSymWin": exported_sym_win,
         "linearLogit": exported_logit,
         "volatilityEstimate": round(label_std, 8),
         "residualStd": round(residual_std, 8),
-        "calibrationVersion": f"walkforward-sym-ensemble-v4-h{horizon}",
+        "calibrationVersion": f"walkforward-sym-ev-v5-h{horizon}",
         "domainMin": d_min,
         "domainMax": d_max,
     }
 
+    def _val_objective(ev: dict[str, Any]) -> float:
+        n_sig = int(ev.get("gatedSignals", 0))
+        pf = float(ev.get("barrierProfitFactor", 0.0))
+        exp_r = float(ev.get("barrierNetExpectancyR", -1.0))
+        hit = float(ev.get("gatedHitRate", 0.0))
+        if n_sig >= 30:
+            return pf * min(1.0, n_sig / 60.0) + 0.85 * exp_r + 0.25 * (hit - 0.5)
+        return -0.5 + 0.01 * n_sig
+
+    tb_pool = (0.25, 0.35, 0.50, 0.65, 0.75) if horizon <= 3600 else (0.0, 0.25, 0.50, 0.70, 0.85)
+    artifact = {**base_artifact, "treeBlend": tb_pool[0]}
     val_eval = _evaluate_quant_strategy(artifact, val_s, meta_map, horizon)
+    best_obj = _val_objective(val_eval)
+    for tb_cand in tb_pool[1:]:
+        cand_art = {**base_artifact, "treeBlend": tb_cand}
+        cand_eval = _evaluate_quant_strategy(cand_art, val_s, meta_map, horizon)
+        cand_obj = _val_objective(cand_eval)
+        if cand_obj > best_obj:
+            best_obj = cand_obj
+            artifact = cand_art
+            val_eval = cand_eval
+
+    selected_arch = f"symmetric_ev_ensemble_v5(tb={artifact['treeBlend']})"
+
     seen_eval = _evaluate_quant_strategy(artifact, splits["seen_test"], meta_map, horizon)
     unseen_eval = _evaluate_quant_strategy(artifact, splits["unseen_test"], meta_map, horizon)
 
@@ -995,6 +1230,7 @@ def train_horizon_model(
 
     report = {
         "horizonSeconds": horizon,
+        "architecture": selected_arch,
         "primaryInterval": HORIZON_TIMEFRAMES[horizon]["primary_interval"],
         "contextInterval": HORIZON_TIMEFRAMES[horizon]["context_interval"],
         "selectedAlpha": best_alpha,
@@ -1025,6 +1261,8 @@ def run_training(artifacts_dir: str | Path | None = None) -> dict[str, Any]:
         cfg = HORIZON_TIMEFRAMES[h]
         needed_intervals.add(cfg["primary_interval"])
         needed_intervals.add(cfg["context_interval"])
+        if cfg.get("macro_interval"):
+            needed_intervals.add(cfg["macro_interval"])
 
     all_symbols = SEEN_SYMBOLS + UNSEEN_SYMBOLS
     sorted_intervals = sorted(needed_intervals)
@@ -1033,14 +1271,14 @@ def run_training(artifacts_dir: str | Path | None = None) -> dict[str, Any]:
 
     def _fetch_symbol_bundle(sym: str) -> tuple[str, tuple[list[datetime], list[float]], dict[str, list[Candle]]]:
         sym_bars: dict[str, list[Candle]] = {}
-        with httpx.Client(timeout=15.0) as client:
-            fund = _fetch_binance_funding(sym, client=client, pages=4)
+        with httpx.Client(timeout=25.0) as client:
+            fund = _fetch_binance_funding(sym, client=client, pages=6)
             for interval in sorted_intervals:
                 target = INTERVAL_FETCH_DEPTHS.get(interval, 1500)
                 sym_bars[interval] = load_candles(sym, interval, limit=target, client=client)
         return sym, fund, sym_bars
 
-    with ThreadPoolExecutor(max_workers=6) as pool:
+    with ThreadPoolExecutor(max_workers=2) as pool:
         futures = [pool.submit(_fetch_symbol_bundle, sym) for sym in all_symbols]
         for fut in as_completed(futures):
             sym, fund, sym_bars = fut.result()
@@ -1064,7 +1302,8 @@ def run_training(artifacts_dir: str | Path | None = None) -> dict[str, Any]:
         st = report["seenTest"]
         ut = report["unseenTest"]
         print(
-            f"[train h={h}] alpha={artifact['ridgeAlpha']} logC={artifact['logisticC']} "
+            f"[train h={h}] arch={report['architecture']} alpha={artifact['ridgeAlpha']} logC={artifact['logisticC']} "
+            f"valPF={report['validation'].get('barrierProfitFactor')} "
             f"seenAcc={st.get('rawDirectionalAccuracy')} seenGatedAcc={st.get('gatedHitRate')} "
             f"seenPF={st.get('barrierProfitFactor')} seenEV_R={st.get('barrierNetExpectancyR')} "
             f"unseenPF={ut.get('barrierProfitFactor')} unseenEV_R={ut.get('barrierNetExpectancyR')} "
@@ -1076,15 +1315,15 @@ def run_training(artifacts_dir: str | Path | None = None) -> dict[str, Any]:
     bundle_id = str(
         uuid5(
             NAMESPACE_URL,
-            f"cryptolab:quant-horizon-v4:{bundle_prep_hash}:{json.dumps(artifact_hashes, sort_keys=True)}",
+            f"cryptolab:quant-horizon-v5:{bundle_prep_hash}:{json.dumps(artifact_hashes, sort_keys=True)}",
         )
     )
-    training_dataset_id = str(uuid5(NAMESPACE_URL, f"cryptolab:binance-usdm-panel-v4:{','.join(all_symbols)}"))
+    training_dataset_id = str(uuid5(NAMESPACE_URL, f"cryptolab:binance-usdm-panel-v5:{','.join(all_symbols)}"))
 
     active_bundle = {
         "bundleId": bundle_id,
-        "numericModelVersion": "quant-horizon-v4",
-        "explanationModelVersion": "template-quant-v4",
+        "numericModelVersion": "quant-horizon-v5",
+        "explanationModelVersion": "template-quant-v5",
         "featureVersion": QUANT_FEATURE_VERSION,
         "featureSchemaHash": QUANT_SCHEMA_HASH,
         "preprocessingHash": bundle_prep_hash,
@@ -1110,7 +1349,7 @@ def run_training(artifacts_dir: str | Path | None = None) -> dict[str, Any]:
         "unseenSymbols": list(UNSEEN_SYMBOLS),
         "horizons": horizon_reports,
     }
-    report_path = reports_dir / "quant-horizon-v4-report.json"
+    report_path = reports_dir / "quant-horizon-v5-report.json"
     report_path.write_text(json.dumps(full_report, indent=2), encoding="utf-8")
     print(f"[done] Wrote active bundle {bundle_id} -> {bundle_path}")
     return full_report

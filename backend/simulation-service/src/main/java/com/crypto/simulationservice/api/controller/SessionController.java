@@ -49,6 +49,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 
@@ -309,6 +310,9 @@ public class SessionController {
         UUID instrumentId = catalog.resolveInstrumentUuid(
                 body.hasNonNull("instrumentId") ? body.get("instrumentId").asText() : "BTCUSDT"
         );
+        if (body.hasNonNull("symbol") && !body.get("symbol").asText().isBlank()) {
+            catalog.rememberSymbol(instrumentId, body.get("symbol").asText());
+        }
 
         com.fasterxml.jackson.databind.node.ObjectNode normalizedBody = body.deepCopy();
         normalizedBody.put("sessionId", sessionId.toString());
@@ -568,6 +572,21 @@ public class SessionController {
             if (!latestReason.isBlank()) {
                 result.put("reason", latestReason);
             }
+            if ("CLOSE_POSITION".equals(cmd.get("type")) && cmd.get("payloadJson") != null) {
+                try {
+                    JsonNode closePayload = objectMapper.readTree((String) cmd.get("payloadJson"));
+                    for (String field : List.of("positionId", "symbol", "side", "fillPrice", "filledQuantity",
+                            "grossPnl", "feeCharged", "realizedPnl", "reason")) {
+                        if (closePayload.hasNonNull(field)) {
+                            result.put(field, closePayload.get(field).asText());
+                        }
+                    }
+                    if (closePayload.has("partial")) {
+                        result.put("partial", closePayload.get("partial").asBoolean(false));
+                    }
+                } catch (Exception ignored) {
+                }
+            }
             result.put("updatedAt", latestUpdatedAt.toString());
         }
         return result;
@@ -602,11 +621,16 @@ public class SessionController {
         return Map.of("items", items);
     }
 
+    public ResponseEntity<Map<String, Object>> closePosition(Jwt jwt, UUID positionId) {
+        return closePosition(jwt, positionId, null);
+    }
+
     @PostMapping("/positions/{positionId}/close")
     @Transactional
     public ResponseEntity<Map<String, Object>> closePosition(
             @AuthenticationPrincipal Jwt jwt,
-            @PathVariable("positionId") UUID positionId
+            @PathVariable("positionId") UUID positionId,
+            @RequestBody(required = false) Map<String, Object> body
     ) {
         UUID ownerId = UUID.fromString(jwt.getSubject());
         var posList = jdbc.queryForList("""
@@ -622,15 +646,70 @@ public class SessionController {
             throw new BusinessException(BusinessException.Code.NOT_FOUND);
         }
         UUID sessionId = posList.getFirst();
+        Long expectedVersion = null;
+        BigDecimal closeQuantity = null;
+        if (body != null) {
+            Object rawVer = body.get("expectedVersion");
+            if (rawVer instanceof Number num) {
+                expectedVersion = num.longValue();
+            } else if (rawVer instanceof String s && !s.isBlank()) {
+                expectedVersion = Long.parseLong(s.trim());
+            }
+            Object rawQty = body.get("closeQuantity");
+            if (rawQty != null && !rawQty.toString().isBlank()) {
+                closeQuantity = Decimal.parse(rawQty.toString());
+            }
+        }
         Instant now = clock.instant();
 
-        reportingService.closeOpenPositions(sessionId, null, positionId, now);
+        SimulationReportingService.ManualCloseResult closed = reportingService.closePositionWithDetails(
+                sessionId, positionId, expectedVersion, closeQuantity, now
+        );
 
         UUID commandId = UUID.randomUUID();
+        Map<String, Object> cmdPayload = new LinkedHashMap<>();
+        cmdPayload.put("positionId", closed.positionId().toString());
+        cmdPayload.put("symbol", closed.symbol());
+        cmdPayload.put("side", closed.side());
+        cmdPayload.put("partial", closed.partial());
+        cmdPayload.put("filledQuantity", Decimal.wire(closed.closedQuantity()));
+        cmdPayload.put("fillPrice", Decimal.wire(closed.exitPrice()));
+        cmdPayload.put("grossPnl", Decimal.wire(closed.grossPnl()));
+        cmdPayload.put("feeCharged", Decimal.wire(closed.closingFee()));
+        cmdPayload.put("realizedPnl", Decimal.wire(closed.realizedNetPnl()));
+        cmdPayload.put("reason", closed.exitReason());
+        String cmdPayloadJson = "{}";
+        try {
+            cmdPayloadJson = objectMapper.writeValueAsString(cmdPayload);
+        } catch (Exception ignored) {
+        }
+
         jdbc.update("""
                 INSERT INTO commands(id, session_id, type, payload, status, reason, created_at, updated_at)
-                VALUES (?, ?, 'CLOSE_POSITION', '{}'::jsonb, 'FILLED', NULL, ?, ?)
-                """, commandId, sessionId, Timestamp.from(now), Timestamp.from(now));
+                VALUES (?, ?, 'CLOSE_POSITION', CAST(? AS jsonb), 'FILLED', ?, ?, ?)
+                """, commandId, sessionId, cmdPayloadJson, closed.exitReason(), Timestamp.from(now), Timestamp.from(now));
+
+        Map<String, Object> sseExitPayload = new LinkedHashMap<>();
+        sseExitPayload.put("positionId", closed.positionId().toString());
+        sseExitPayload.put("sessionId", closed.sessionId().toString());
+        sseExitPayload.put("instrumentId", closed.instrumentId().toString());
+        sseExitPayload.put("symbol", closed.symbol());
+        sseExitPayload.put("side", closed.side());
+        sseExitPayload.put("status", closed.partial() ? "PARTIAL_CLOSED" : "CLOSED");
+        sseExitPayload.put("reason", closed.exitReason());
+        sseExitPayload.put("partial", closed.partial());
+        sseExitPayload.put("closedQuantity", Decimal.wire(closed.closedQuantity()));
+        sseExitPayload.put("remainingQuantity", Decimal.wire(closed.remainingQuantity()));
+        sseExitPayload.put("markPrice", Decimal.wire(closed.exitPrice()));
+        sseExitPayload.put("exitPrice", Decimal.wire(closed.exitPrice()));
+        sseExitPayload.put("grossPnl", Decimal.wire(closed.grossPnl()));
+        sseExitPayload.put("closingFee", Decimal.wire(closed.closingFee()));
+        sseExitPayload.put("realizedPnl", Decimal.wire(closed.realizedNetPnl()));
+        sseExitPayload.put("closedAt", closed.closedAt().toString());
+
+        SseRing ring = ringFor(sessionId);
+        ring.publish("position.closed", sseExitPayload);
+        ring.publish("session.updated", findSessionMap(ownerId, sessionId));
 
         return ResponseEntity.status(HttpStatus.ACCEPTED).body(Map.of(
                 "commandId", commandId.toString(),
@@ -638,6 +717,100 @@ public class SessionController {
                 "statusUrl", "/api/v1/sim/commands/" + commandId,
                 "acceptedAt", now.toString()
         ));
+    }
+
+    @GetMapping("/closed-trades")
+    @Transactional
+    public Map<String, Object> listClosedTrades(
+            @AuthenticationPrincipal Jwt jwt,
+            @RequestParam("sessionId") String rawSessionId,
+            @RequestParam(required = false) String symbol,
+            @RequestParam(required = false) String side,
+            @RequestParam(defaultValue = "100") int limit
+    ) {
+        UUID ownerId = UUID.fromString(jwt.getSubject());
+        UUID sessionId = resolveOwnedSessionId(ownerId, rawSessionId);
+        findSessionMap(ownerId, sessionId);
+        liquidationMonitorService.checkAndPublish(ownerId, sessionId);
+
+        String symFilter = symbol != null ? symbol.trim().toUpperCase(Locale.ROOT) : "";
+        String sideFilter = side != null ? side.trim().toUpperCase(Locale.ROOT) : "";
+        List<SimulationReportingService.ClosedTradeItem> all = reportingService.listClosedTrades(ownerId, sessionId, limit);
+
+        List<Map<String, Object>> items = new ArrayList<>();
+        BigDecimal grossSum = BigDecimal.ZERO;
+        BigDecimal feesSum = BigDecimal.ZERO;
+        BigDecimal fundingSum = BigDecimal.ZERO;
+        BigDecimal liqSum = BigDecimal.ZERO;
+        BigDecimal netSum = BigDecimal.ZERO;
+        int winCount = 0;
+        int lossCount = 0;
+
+        for (var t : all) {
+            if (!symFilter.isBlank()
+                    && (t.symbol() == null || !t.symbol().toUpperCase(Locale.ROOT).contains(symFilter))) {
+                continue;
+            }
+            if (!sideFilter.isBlank() && !"ALL".equals(sideFilter)
+                    && (t.side() == null || !t.side().equalsIgnoreCase(sideFilter))) {
+                continue;
+            }
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("id", t.id());
+            row.put("positionId", t.positionId().toString());
+            row.put("sessionId", t.sessionId().toString());
+            row.put("instrumentId", t.instrumentId().toString());
+            row.put("symbol", t.symbol());
+            row.put("side", t.side());
+            row.put("status", t.status());
+            row.put("quantity", Decimal.wire(t.quantity()));
+            row.put("entryPrice", Decimal.wire(t.entryPrice()));
+            row.put("closePrice", t.closePrice() != null ? Decimal.wire(t.closePrice()) : null);
+            row.put("horizonSeconds", t.horizonSeconds());
+            row.put("expiryPolicy", t.expiryPolicy());
+            row.put("deadlineAt", t.deadlineAt() != null ? t.deadlineAt().toString() : null);
+            row.put("openedAt", t.openedAt().toString());
+            row.put("closedAt", t.closedAt() != null ? t.closedAt().toString() : null);
+            row.put("exitReason", t.exitReason());
+            row.put("earlyClosed", t.earlyClosed());
+            row.put("realizedPnl", Decimal.wire(t.realizedPnl()));
+            row.put("openFee", Decimal.wire(t.openFee()));
+            row.put("closeFee", Decimal.wire(t.closeFee()));
+            row.put("totalFees", Decimal.wire(t.totalFees()));
+            row.put("signedFunding", Decimal.wire(t.signedFunding()));
+            row.put("liquidationFees", Decimal.wire(t.liquidationFees()));
+            row.put("netRealizedPnl", Decimal.wire(t.netRealizedPnl()));
+            items.add(row);
+
+            grossSum = grossSum.add(t.realizedPnl());
+            feesSum = feesSum.add(t.totalFees());
+            fundingSum = fundingSum.add(t.signedFunding());
+            liqSum = liqSum.add(t.liquidationFees());
+            netSum = netSum.add(t.netRealizedPnl());
+            if (t.netRealizedPnl().signum() > 0) {
+                winCount++;
+            } else if (t.netRealizedPnl().signum() < 0) {
+                lossCount++;
+            }
+        }
+
+        Map<String, Object> summary = new LinkedHashMap<>();
+        summary.put("closedCount", items.size());
+        summary.put("winCount", winCount);
+        summary.put("lossCount", lossCount);
+        summary.put("realizedPnl", Decimal.wire(Decimal.cash(grossSum)));
+        summary.put("totalFees", Decimal.wire(Decimal.cash(feesSum)));
+        summary.put("signedFunding", Decimal.wire(Decimal.cash(fundingSum)));
+        summary.put("liquidationFees", Decimal.wire(Decimal.cash(liqSum)));
+        summary.put("netRealizedPnl", Decimal.wire(Decimal.cash(netSum)));
+
+        Map<String, Object> response = new LinkedHashMap<>();
+        response.put("sessionId", sessionId.toString());
+        response.put("currency", "USDT");
+        response.put("items", items);
+        response.put("summary", summary);
+        response.put("asOf", clock.instant().toString());
+        return response;
     }
 
     @PatchMapping("/positions/{positionId}/brackets")

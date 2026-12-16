@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { AlertTriangle, BrainCircuit, CheckCircle2, History, X } from 'lucide-react';
-import type { CandleInterval, CandleSeriesResponse, InstrumentItem } from '@/shared/contracts/types';
+import type { CandleSeriesResponse, InstrumentItem } from '@/shared/contracts/types';
 import { queryKeys } from '@/shared/api/queryKeys';
 import { useAuth } from '@/features/auth/AuthContext';
 import { savePersistedJobs } from '@/shared/storage/jobPersistence';
@@ -10,9 +10,11 @@ import { useManagedSseStream } from '@/shared/stream/useManagedSseStream';
 import { formatMoney, formatSignedMoney } from '@/shared/formatting/formatters';
 import { decimalSign } from '@/shared/formatting/decimalParser';
 import { marketApi } from '@/features/market/api';
+import { candleRefetchIntervalMs, parseChartTimeframe, resolveCandleRequestParams } from '@/features/market/chartTheme';
 import { InstrumentSelector } from '@/features/market/InstrumentSelector';
 import { PriceCard } from '@/features/market/PriceCard';
 import { CandleChart } from '@/features/market/CandleChart';
+import { useHistoricalCandleBackfill } from '@/features/market/useHistoricalCandleBackfill';
 import {
   mergeLiveSnapshotIntoCandles,
   reconcileIncomingCandles,
@@ -23,9 +25,10 @@ import { SessionStatusBadge, walletPnlToneClass } from '@/features/sessions/Sess
 import { Badge, Button, Card } from '@/shared/ui/Primitives';
 import { ErrorBanner } from '@/shared/ui/Feedback';
 import { cn } from '@/shared/ui/cn';
+import { getAccountSummary } from '@/features/reports/api';
 import { tradingApi } from './api';
 import { OrderTicket, type AiProposalSeed } from './OrderTicket';
-import { OpenOrdersTable, PositionsTable } from './PositionsAndOrders';
+import { ClosedTradesTable, OpenOrdersTable, PositionsTable } from './PositionsAndOrders';
 
 export function TradeWorkspacePage() {
   const { sessionId = '' } = useParams<{ sessionId: string }>();
@@ -36,7 +39,7 @@ export function TradeWorkspacePage() {
 
   const queryClient = useQueryClient();
   const [selectedInstrument, setSelectedInstrument] = useState<InstrumentItem | null>(null);
-  const [blotterTab, setBlotterTab] = useState<'POSITIONS' | 'ORDERS'>('POSITIONS');
+  const [blotterTab, setBlotterTab] = useState<'POSITIONS' | 'ORDERS' | 'CLOSED'>('POSITIONS');
   const [autoExitAlert, setAutoExitAlert] = useState<{ tone: 'danger' | 'success'; message: string } | null>(null);
   const [aiSeed, setAiSeed] = useState<AiProposalSeed | null>(
     () => (location.state as { aiProposalSeed?: AiProposalSeed } | null)?.aiProposalSeed ?? null
@@ -86,12 +89,14 @@ export function TradeWorkspacePage() {
 
   const selectedInstrumentId =
     selectedInstrument?.instrumentId ?? urlInstrumentId ?? aiSeed?.symbol ?? null;
-  const chartInterval = (searchParams.get('interval') as CandleInterval | null) ?? '15m';
+  const chartInterval = parseChartTimeframe(searchParams.get('interval'));
+  const candleReq = useMemo(() => resolveCandleRequestParams(chartInterval, 120), [chartInterval]);
 
   const sessionQuery = useQuery({
     queryKey: queryKeys.sessions.detail(sessionId),
     queryFn: ({ signal }) => sessionsApi.getById(sessionId, signal),
     enabled: Boolean(sessionId),
+    refetchInterval: (query) => ((query.state.data?.openPositionCount ?? 0) > 0 ? 4_000 : 12_000),
   });
 
   const effectiveSessionId = sessionQuery.data?.id ?? sessionId;
@@ -113,15 +118,18 @@ export function TradeWorkspacePage() {
       queryKeys.sessions.detail(effectiveSessionId),
       queryKeys.trading.positions(effectiveSessionId),
       queryKeys.trading.openOrders(effectiveSessionId),
+      queryKeys.trading.closedTrades(effectiveSessionId),
       queryKeys.account.summary(effectiveSessionId),
     ],
     onAcceptedEvent: (evt) => {
       if (evt.event === 'position.liquidated' || evt.event === 'position.closed' || evt.event === 'session.updated') {
         void queryClient.invalidateQueries({ queryKey: queryKeys.sessions.detail(effectiveSessionId) });
+        void queryClient.invalidateQueries({ queryKey: queryKeys.sessions.all });
         void queryClient.invalidateQueries({ queryKey: queryKeys.trading.positions(effectiveSessionId) });
         void queryClient.invalidateQueries({ queryKey: queryKeys.trading.openOrders(effectiveSessionId) });
+        void queryClient.invalidateQueries({ queryKey: queryKeys.trading.closedTrades(effectiveSessionId) });
         void queryClient.invalidateQueries({ queryKey: queryKeys.account.summary(effectiveSessionId) });
-        void queryClient.invalidateQueries({ queryKey: ['account', 'trades', effectiveSessionId] });
+        void queryClient.invalidateQueries({ queryKey: queryKeys.account.tradesRoot });
       }
       if (evt.event === 'position.liquidated') {
         let symbol = 'Pozisyon';
@@ -142,30 +150,44 @@ export function TradeWorkspacePage() {
         let symbol = 'Pozisyon';
         let reason: string | undefined;
         let exitPrice: string | undefined;
+        let realizedPnl: string | undefined;
+        let partial = false;
         try {
           const parsed = JSON.parse(evt.data) as {
             symbol?: string;
             reason?: string;
             exitPrice?: string;
+            realizedPnl?: string;
+            partial?: boolean;
           };
           if (parsed.symbol) {
             symbol = parsed.symbol;
           }
           reason = parsed.reason;
           exitPrice = parsed.exitPrice;
+          realizedPnl = parsed.realizedPnl;
+          partial = Boolean(parsed.partial);
         } catch {
           // ham metin fallback
         }
-        const priceSuffix = exitPrice ? ` · ${formatMoney(exitPrice)}` : '';
-        if (reason === 'TAKE_PROFIT') {
+        const priceSuffix = exitPrice ? ` · Çıkış: ${formatMoney(exitPrice)}` : '';
+        const pnlSuffix = realizedPnl !== undefined ? ` · Net K/Z: ${formatSignedMoney(realizedPnl)}` : '';
+        if (reason === 'MANUAL_CLOSE' || reason === 'PARTIAL_CLOSE' || reason === 'CLOSE_ALL') {
+          const pnlSign = realizedPnl !== undefined ? decimalSign(realizedPnl) : null;
+          const isPositive = pnlSign === null || pnlSign >= 0;
+          setAutoExitAlert({
+            tone: isPositive ? 'success' : 'danger',
+            message: `${symbol} pozisyonu ${partial ? 'kısmen' : 'erken/manuel'} kapatıldı${priceSuffix}${pnlSuffix}.`,
+          });
+        } else if (reason === 'TAKE_PROFIT' || reason === 'DEADLINE_TAKE_PROFIT') {
           setAutoExitAlert({
             tone: 'success',
-            message: `${symbol} pozisyonu Kâr Al (TP${priceSuffix}) seviyesine ulaştığı için sistem tarafından otomatik kapatıldı.`,
+            message: `${symbol} pozisyonu Kâr Al (TP${priceSuffix}${pnlSuffix}) seviyesinde kapatıldı.`,
           });
         } else {
           setAutoExitAlert({
             tone: 'danger',
-            message: `${symbol} pozisyonu Zarar Durdur (SL${priceSuffix}) seviyesine ulaştığı için sistem tarafından otomatik kapatıldı.`,
+            message: `${symbol} pozisyonu Zarar Durdur (SL${priceSuffix}${pnlSuffix}) seviyesinde kapatıldı.`,
           });
         }
       }
@@ -189,29 +211,42 @@ export function TradeWorkspacePage() {
     queryKey: queryKeys.market.quote(selectedInstrumentId ?? ''),
     queryFn: ({ signal }) => marketApi.getSnapshot(selectedInstrumentId!, signal),
     enabled: Boolean(selectedInstrumentId),
-    refetchInterval: marketStream.status === 'LIVE' ? false : 2_000,
+    refetchInterval: marketStream.status === 'LIVE' ? 3_000 : 2_000,
   });
 
   const candlesQuery = useQuery({
-    queryKey: queryKeys.market.candles(selectedInstrumentId ?? '', chartInterval),
+    queryKey: queryKeys.market.candles(selectedInstrumentId ?? '', candleReq.cacheTag),
     queryFn: async ({ signal }) => {
+      const req = resolveCandleRequestParams(chartInterval, 120);
       const next = await marketApi.getCandles(
-        { instrumentId: selectedInstrumentId!, interval: chartInterval },
-        signal
+        {
+          instrumentId: selectedInstrumentId!,
+          interval: req.interval,
+          limit: req.limit,
+          startTime: req.startTime,
+        },
+        signal,
       );
       const prev = queryClient.getQueryData<CandleSeriesResponse>(
-        queryKeys.market.candles(selectedInstrumentId ?? '', chartInterval)
+        queryKeys.market.candles(selectedInstrumentId ?? '', req.cacheTag),
       );
       return reconcileIncomingCandles(prev, next);
     },
     enabled: Boolean(selectedInstrumentId),
-    refetchInterval: chartInterval === '1m' ? 1_500 : 2_500,
+    refetchInterval: candleRefetchIntervalMs(chartInterval),
   });
 
-  const liveCandles = useMemo(
+  const baseLiveCandles = useMemo(
     () => mergeLiveSnapshotIntoCandles(candlesQuery.data, quoteQuery.data),
     [candlesQuery.data, quoteQuery.data]
   );
+
+  const backfill = useHistoricalCandleBackfill({
+    instrumentId: selectedInstrumentId,
+    interval: candleReq.interval,
+    liveSeries: baseLiveCandles,
+  });
+  const liveCandles = backfill.series;
 
   const positionsQuery = useQuery({
     queryKey: queryKeys.trading.positions(effectiveSessionId),
@@ -232,8 +267,27 @@ export function TradeWorkspacePage() {
     refetchInterval: sessionStream.status === 'LIVE' ? false : 8_000,
   });
 
+  const closedTradesQuery = useQuery({
+    queryKey: queryKeys.trading.closedTrades(effectiveSessionId),
+    queryFn: ({ signal }) => tradingApi.listClosedTrades({ sessionId: effectiveSessionId, limit: 50, signal }),
+    enabled: Boolean(effectiveSessionId) && !sessionQuery.isError,
+    refetchInterval: sessionStream.status === 'LIVE' ? false : 8_000,
+  });
+
+  const summaryQuery = useQuery({
+    queryKey: queryKeys.account.summary(effectiveSessionId),
+    queryFn: ({ signal }) => getAccountSummary(effectiveSessionId, signal),
+    enabled: Boolean(effectiveSessionId) && !sessionQuery.isError,
+    refetchInterval: sessionStream.status === 'LIVE' ? false : 10_000,
+  });
+
   const positions = positionsQuery.data?.items ?? [];
   const openOrders = openOrdersQuery.data?.items ?? [];
+  const closedTrades = closedTradesQuery.data?.items ?? [];
+  const closedSummaryNetPnl =
+    closedTradesQuery.data && closedTrades.length > 0
+      ? closedTradesQuery.data.summary.netRealizedPnl
+      : (summaryQuery.data?.netRealizedPnl ?? sessionQuery.data?.realizedPnl);
 
   const prevOpenPositionsCountRef = useRef<number | null>(null);
   useEffect(() => {
@@ -241,8 +295,10 @@ export function TradeWorkspacePage() {
     prevOpenPositionsCountRef.current = positions.length;
     if (prev !== null && prev > positions.length && effectiveSessionId) {
       void queryClient.invalidateQueries({ queryKey: queryKeys.sessions.detail(effectiveSessionId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.sessions.all });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.trading.closedTrades(effectiveSessionId) });
       void queryClient.invalidateQueries({ queryKey: queryKeys.account.summary(effectiveSessionId) });
-      void queryClient.invalidateQueries({ queryKey: ['account', 'trades', effectiveSessionId] });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.account.tradesRoot });
     }
   }, [effectiveSessionId, positions.length, queryClient]);
 
@@ -282,6 +338,17 @@ export function TradeWorkspacePage() {
                     <strong className="text-[#0a0a0a]">
                       {formatMoney(
                         sessionQuery.data.reservedBalance,
+                        sessionQuery.data.currency
+                      )}
+                    </strong>
+                  </span>
+                )}
+                {closedSummaryNetPnl !== undefined && closedSummaryNetPnl !== null && (
+                  <span className="text-[#737373]">
+                    Gerçekleşen K/Z:{' '}
+                    <strong className={walletPnlToneClass(closedSummaryNetPnl)}>
+                      {formatSignedMoney(
+                        closedSummaryNetPnl,
                         sessionQuery.data.currency
                       )}
                     </strong>
@@ -384,9 +451,9 @@ export function TradeWorkspacePage() {
       )}
 
       {/* 3 Sütunlu Kurumsal Terminal Düzeni */}
-      <div className="grid gap-3 lg:grid-cols-[240px_minmax(0,1fr)_360px]">
+      <div className="grid gap-3 lg:grid-cols-[225px_minmax(0,1fr)_350px]">
         {/* Sol Sütun: Dinamik Enstrüman Kataloğu */}
-        <div className="h-[520px] lg:h-[780px]">
+        <div className="h-[520px] lg:h-[940px]">
           <InstrumentSelector
             selectedInstrumentId={selectedInstrumentId}
             hasSelectedInstrument={Boolean(selectedInstrument)}
@@ -422,7 +489,11 @@ export function TradeWorkspacePage() {
             error={candlesQuery.isError ? candlesQuery.error : null}
             onRetry={() => void candlesQuery.refetch()}
             timezone={timezone}
-            height={300}
+            height={520}
+            initialVisibleBars={candleReq.initialVisibleBars}
+            hasMoreHistory={backfill.hasMoreHistory}
+            loadingHistory={backfill.loadingHistory}
+            onLoadMoreHistory={backfill.loadMoreHistory}
           />
 
           {/* Alt Blotter: Açık Pozisyonlar ve Açık Limit Emirler */}
@@ -457,6 +528,20 @@ export function TradeWorkspacePage() {
                 >
                   Açık Limit Emirler ({openOrders.length})
                 </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={blotterTab === 'CLOSED'}
+                  onClick={() => setBlotterTab('CLOSED')}
+                  className={cn(
+                    'rounded-none border px-3 py-1 text-xs font-semibold transition-colors',
+                    blotterTab === 'CLOSED'
+                      ? 'border-[#0a0a0a] bg-[#0a0a0a] text-white'
+                      : 'border-transparent text-[#737373] hover:text-[#0a0a0a]'
+                  )}
+                >
+                  Kapalı İşlemler ({closedTrades.length})
+                </button>
               </div>
             </div>
 
@@ -473,18 +558,48 @@ export function TradeWorkspacePage() {
                     sessionId={effectiveSessionId}
                     positions={positions}
                     timezone={timezone}
+                    onCloseSettled={(cmd) => {
+                      const sym = cmd.symbol || 'Pozisyon';
+                      const pricePart = cmd.fillPrice ? ` · Çıkış: ${formatMoney(cmd.fillPrice)}` : '';
+                      const netPart = cmd.realizedPnl !== undefined && cmd.realizedPnl !== null
+                        ? ` · Net K/Z: ${formatSignedMoney(cmd.realizedPnl)}`
+                        : '';
+                      const pnlSign =
+                        cmd.realizedPnl !== undefined && cmd.realizedPnl !== null
+                          ? decimalSign(cmd.realizedPnl)
+                          : null;
+                      const positive = pnlSign === null || pnlSign >= 0;
+                      setAutoExitAlert({
+                        tone: positive ? 'success' : 'danger',
+                        message: `${sym} ${cmd.partial ? 'kısmen' : 'erken/manuel'} kapatıldı${pricePart}${netPart}.`,
+                      });
+                    }}
                   />
                 )
-              ) : openOrdersQuery.isError ? (
+              ) : blotterTab === 'ORDERS' ? (
+                openOrdersQuery.isError ? (
+                  <ErrorBanner
+                    error={openOrdersQuery.error}
+                    title="Açık emirler yüklenemedi"
+                    onRetry={() => void openOrdersQuery.refetch()}
+                  />
+                ) : (
+                  <OpenOrdersTable
+                    sessionId={effectiveSessionId}
+                    orders={openOrders}
+                    timezone={timezone}
+                  />
+                )
+              ) : closedTradesQuery.isError ? (
                 <ErrorBanner
-                  error={openOrdersQuery.error}
-                  title="Açık emirler yüklenemedi"
-                  onRetry={() => void openOrdersQuery.refetch()}
+                  error={closedTradesQuery.error}
+                  title="Kapalı işlemler yüklenemedi"
+                  onRetry={() => void closedTradesQuery.refetch()}
                 />
               ) : (
-                <OpenOrdersTable
-                  sessionId={effectiveSessionId}
-                  orders={openOrders}
+                <ClosedTradesTable
+                  trades={closedTrades}
+                  currency={sessionQuery.data?.currency ?? 'USDT'}
                   timezone={timezone}
                 />
               )}
